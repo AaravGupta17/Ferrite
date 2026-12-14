@@ -20,9 +20,9 @@ All notable changes to Ferrite's public C API are documented here, per the
   inserted or renumbered), new compile-time options, or documentation changes.
 - **Patch** (PATCH bump): internal fixes that do not touch the public API.
 
-## [0.1.0]
+## [0.1.0] - 2026-12-14
 
-Not yet tagged; the release date is added when `v0.1.0` is tagged.
+Tagged as `v0.1.0` (commit `b15bacb`).
 
 This is the first public release. Ferrite is pre-1.0 software: its validation
 is real but narrow (see "Known issues" and `docs/validation-evidence.md`).
