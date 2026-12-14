@@ -1,0 +1,5 @@
+# Serial capture of the device log (validation/capture.py).
+# The log checkers (check_device_log.py, check_heap_layout.py), their tests
+# and the validation helper scripts use the Python standard library only.
+# Python >= 3.11 (we used 3.13.17).
+pyserial==3.5

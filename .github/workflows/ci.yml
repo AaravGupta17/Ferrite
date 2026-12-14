@@ -1,0 +1,297 @@
+# CI pipeline. Runs on every push to main and on every pull request.
+#
+# Legs:
+#   test       — Debug build (ASan/UBSan when the toolchain ships them), full ctest.
+#   windows    — MSYS2 MinGW Debug build, full ctest; also builds the
+#                WIN32-only test_windows_header (<windows.h> before the
+#                planner header).
+#   tsan       — ThreadSanitizer build of test_plan_ws: concurrent planning
+#                with distinct FePlanWorkspaces must be race-free.
+#   sanitize   — Debug, sanitizers MANDATORY: the job fails if CMake reports
+#                "ASan/UBSan requested but unavailable". This is the leg that
+#                guarantees sanitizers are never silently skipped in CI.
+#   fuzz       — clang's libFuzzer against the ONNX parser, time-boxed, in a
+#                persistent corpus (fuzz/corpus). Fails on crash/sanitizer trip.
+#   perf       — Release bench_avx2 vs committed bench/baseline.json
+#                (model-independent microbench; the acoustic model is not part
+#                of the gate). Built with FERRITE_SANITIZE=OFF: the numbers
+#                must measure optimized code, not an instrumented build.
+#                Threshold 30%: shared runners jitter co-tenancy/frequency
+#                scaling beyond 20% on the sub-ms elementwise window.
+#                Re-seed the baseline with:
+#                  bench_avx2 --json > /tmp/cur.json
+#                  python3 tools/check_perf.py --current /tmp/cur.json \
+#                    --seed bench/baseline.json --label linux-ci
+#   coverage   — gcov build + gcovr, per-file report, minimum line coverage.
+#   golden     — Ferrite vs ONNX Runtime on the tools/golden_models zoo:
+#                identical seeds through both runtimes, tolerance-matched.
+#                torch is not installed here, so the two torch_linear_*
+#                models are reported as SKIP (12 of the 14 are compared).
+#
+# Honest-numbers rule: the perf leg reports build mode and CPU in its logs;
+# never tune the threshold (default 20%) to hide a real regression.
+
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: build + test (Debug, ${{ matrix.cc }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=${{ matrix.cc }}
+      - name: Build
+        run: cmake --build build
+      - name: Run suite
+        run: ctest --test-dir build --output-on-failure
+  windows:
+    name: build + test (Windows / MinGW)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
+      - name: Build
+        run: cmake --build build
+      - name: Run suite
+        run: ctest --test-dir build --output-on-failure
+  sanitize:
+    name: build + test (ASan/UBSan mandatory)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure
+        id: configure
+        run: cmake -S . -B build-san -G Ninja -DCMAKE_BUILD_TYPE=Debug -DFERRITE_SANITIZE=ON
+      - name: Assert sanitizers actually enabled
+        run: |
+          cmake -S . -B build-san -G Ninja -DCMAKE_BUILD_TYPE=Debug -DFERRITE_SANITIZE=ON 2>&1 \
+            | tee /tmp/configure.log
+          if grep -q "building without" /tmp/configure.log; then
+            echo "::error::sanitizers were requested but silently disabled"
+            exit 1
+          fi
+      - name: Build
+        run: cmake --build build-san
+      - name: Run suite under sanitizers
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1
+        run: ctest --test-dir build-san --output-on-failure
+
+  tsan:
+    # Concurrent planning with distinct FePlanWorkspaces must be free
+    # of data races. ThreadSanitizer cannot share a build with ASan, so it
+    # gets its own; FERRITE_SANITIZE=OFF keeps ASan/UBSan out of it.
+    name: planner reentrancy (ThreadSanitizer)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure
+        run: >
+          cmake -S . -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=Debug
+          -DFERRITE_SANITIZE=OFF -DCMAKE_C_COMPILER=clang
+          -DCMAKE_C_FLAGS="-fsanitize=thread -g -O1"
+          -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread
+      - name: Build
+        run: cmake --build build-tsan --target test_plan_ws
+      - name: Run under ThreadSanitizer
+        env:
+          TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
+        run: ctest --test-dir build-tsan -R '^test_plan_ws$' --output-on-failure
+
+  fuzz:
+    name: ONNX parser fuzz (libFuzzer)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build clang libclang-rt-dev
+      - name: Configure (Clang)
+        run: cmake -S . -B build-fuzz -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=Debug -DFERRITE_FUZZ=ON
+      - name: Build fuzzer
+        run: cmake --build build-fuzz --target fuzz_onnx_fuzzer
+      - name: Fuzz (time-boxed)
+        continue-on-error: false
+        run: |
+          mkdir -p build-fuzz/artifacts
+          ./build-fuzz/fuzz_onnx_fuzzer fuzz/corpus \
+            -max_total_time=120 \
+            -timeout=10 \
+            -max_len=65536 \
+            -artifact_prefix=build-fuzz/artifacts/
+      - name: Surface crashes if any
+        if: failure()
+        run: ls -la build-fuzz/artifacts/ || true
+
+  perf:
+    name: perf gate (Release)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure (Release)
+        run: cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DFERRITE_SANITIZE=OFF
+      - name: Build bench_avx2
+        run: cmake --build build-release --target bench_avx2
+      - name: Measure
+        run: ./build-release/bench_avx2 --json > /tmp/bench_current.json
+      - name: Compare vs baseline
+        run: |
+          uname -a
+          grep -m1 "model name" /proc/cpuinfo
+          cpu=$(grep -m1 "model name" /proc/cpuinfo | sed 's/.*: //')
+          case "$cpu" in
+            *"EPYC 9V74"*)    base=bench/baseline.json ;;
+            *"Xeon"*"8370C"*) base=bench/baseline-xeon-8370c.json ;;
+            *) echo "::warning::No perf baseline for CPU '$cpu'; gate skipped. Seed one from the perf-linux-ci artifact."; exit 0 ;;
+          esac
+          echo "Using baseline: $base"
+          python3 tools/check_perf.py \
+            --current /tmp/bench_current.json \
+            --baseline "$base" \
+            --label "linux-ci Release ($cpu)" \
+            --threshold 0.30
+      - name: Upload measured output (for re-seeding baseline)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-linux-ci
+          path: /tmp/bench_current.json
+
+  golden:
+    name: golden vs ONNX Runtime
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ninja + python deps
+        run: |
+          sudo apt-get update && sudo apt-get install -y ninja-build python3-pip
+          python3 -m pip install --quiet onnxruntime onnx numpy
+      - name: Configure + build run_model
+        run: |
+          cmake -S . -B build-golden -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-golden --target run_model
+      - name: Generate model zoo
+        run: python3 tools/golden_gen.py
+      - name: Compare Ferrite vs ONNX Runtime
+        run: |
+          python3 tools/golden_compare.py --run-model build-golden/run_model
+
+  coverage:
+    name: coverage gate (gcov)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ninja + gcovr
+        run: sudo apt-get update && sudo apt-get install -y ninja-build gcovr
+      - name: Configure (coverage)
+        run: cmake -S . -B build-cov -G Ninja -DCMAKE_BUILD_TYPE=Debug -DFERRITE_COVERAGE=ON
+      - name: Build + run suite
+        run: |
+          cmake --build build-cov
+          ctest --test-dir build-cov --output-on-failure
+      - name: Coverage report + threshold
+        run: |
+          gcovr -r . -f core/ -f graph/ -f ops/ \
+            --xml coverage.xml \
+            --fail-under-line 70
+      - name: Upload report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage.xml
+
+  pi:
+    # EXPERIMENTAL, NON-GATING. Pi Zero W support is not validated in v0.1.0.
+    # A local reproduction of these exact steps (2026-12-14) failed:
+    #   - tools/bench.c includes the x86-only <cpuid.h>, so ferrite_tools
+    #     and every test that links it do not build for ARM;
+    #   - the tests that do build abort under qemu-user because
+    #     LeakSanitizer cannot run there (FERRITE_SANITIZE defaults to ON);
+    #   - Ubuntu's arm-linux-gnueabihf toolchain and libc target ARMv7, so
+    #     the binaries would not run on the Pi Zero W's ARMv6 ARM1176.
+    # The job is kept for visibility; its result does not gate the workflow.
+    name: Pi Zero W cross-build + QEMU (experimental, non-gating)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install cross toolchain + qemu
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build qemu-user-static
+          # armhf cross gcc: metapackage in noble main, but the runner's mirror
+          # occasionally flubs it — fall back to the versioned handle which is
+          # always in universe.
+          sudo apt-get install -y gcc-arm-linux-gnueabihf \
+            || sudo apt-get install -y gcc-13-arm-linux-gnueabihf
+      - name: Configure (cross)
+        run: cmake -S . -B build-pi -G Ninja \
+          -DCMAKE_TOOLCHAIN_FILE=cmake/raspberry-pi-zero-w.toolchain.cmake
+      - name: Build
+        run: cmake --build build-pi
+      - name: Run suite under QEMU arm
+        run: ctest --test-dir build-pi --output-on-failure
+
+  esp:
+    name: ESP32 component build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Pinned to the ESP-IDF release used for the ESP32-S3 validation
+      # (docs/esp32s3/TOOLCHAIN.md). Do not float this tag.
+      - name: Build ferrite IDF component (compile gate)
+        uses: docker://espressif/idf:v5.4.4
+        with:
+          args: bash -c "cd idf/demo && idf.py set-target esp32s3 && idf.py build"
+      - name: Platform seam parity check
+        run: |
+          # The ESP32 platform file must reject non-Xtensa compilation rather
+          # than silently becoming a host stub.
+          docker run --rm -v "$PWD:/ws" -w /ws espressif/idf:v5.4.4 \
+            bash -c "gcc -c core/platform_esp32.c -o /tmp/nope.o \
+              && echo 'FAIL: platform_esp32 compiled on host' && exit 1 \
+              || echo 'OK: platform_esp32 guards non-Xtensa builds'"
+
+  release-test:
+    name: build + test (Release)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Configure
+        run: cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-Werror
+      - name: Build
+        run: cmake --build build-release
+      - name: Run suite
+        run: ctest --test-dir build-release --output-on-failure

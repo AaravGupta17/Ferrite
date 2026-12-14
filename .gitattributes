@@ -1,0 +1,33 @@
+# Line-ending policy.
+#
+# Every text file is stored with LF in the repository and checked out with
+# LF on every platform, so that a file's bytes (and its sha256) are the same
+# on Linux, macOS and Windows. Git's binary detection still applies: a file
+# git classifies as binary is stored and checked out byte for byte.
+* text=auto eol=lf
+
+# Validated firmware sources stored with CRLF line endings and a trailing
+# lone CR. They are kept byte for byte as validated (never converted), and
+# still diffed as text. acousticferrite/validation/make_source_manifest.py
+# hashes them with CRLF -> LF, which gives the manifest hashes.
+graph/graph.c             -text diff
+graph/graph.h             -text diff
+planner/memory_planner.c  -text diff
+
+# Model artifacts, checkpoints and other binary inputs: never converted,
+# never diffed as text.
+*.femd  binary
+*.onnx  binary
+*.data  binary
+*.pt    binary
+*.bin   binary
+*.elf   binary
+*.png   binary
+*.pdf   binary
+*.docx  binary
+*.pptx  binary
+*.ppt   binary
+
+# Raw serial captures are evidence: kept byte for byte (they contain the
+# device's CRLF line endings) and hashed as such.
+acousticferrite/validation/reference/*.log  -text

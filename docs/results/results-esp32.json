@@ -1,0 +1,134 @@
+{
+  "_comment": [
+    "Every number here was measured on the board named in `board`, not estimated.",
+    "Reproduce with the commands in iris/flashing.md. Device figures come off the",
+    "UART via tools/device_bench.py; host figures from the commands noted per entry."
+  ],
+  "board": {
+    "part": "ESP32-WROOM-32",
+    "core": "dual-core Xtensa LX6",
+    "clock_mhz": 240,
+    "sram_kb": 520,
+    "psram": false,
+    "idf": "v5.4.4",
+    "toolchain": "xtensa-esp32-elf-gcc 14.2.0",
+    "optimization": "-O2 (CONFIG_COMPILER_OPTIMIZATION_PERF)"
+  },
+
+  "planner_bench": {
+    "_what": "idf/demo: hand-built MLP, FP32, weights in RAM. The planner claim.",
+    "model": "mlp_64_128_64_10",
+    "nodes": 7,
+    "tensors": 12,
+    "runs": 50,
+    "mean_us": 690.18,
+    "min_us": 685.0,
+    "max_us": 699.0,
+    "weight_bytes": 69288,
+    "act_planned_bytes": 1280,
+    "act_naive_bytes": 1832,
+    "act_saving_pct": 30.1,
+    "act_arena_peak_bytes": 1592,
+    "heap_free_before": 179400,
+    "heap_free_after": 178972,
+    "_note": "Naive is aligned with FERRITE_PLANNER_ALIGN (4 on device), not a hardcoded 64. The copies in tools/bench_model.c and tests/test_engine.c assume 64, which would overstate the saving here."
+  },
+
+  "cross_architecture_agreement": {
+    "_what": "Same graph, same seeded weights, x86-64 vs Xtensa LX6.",
+    "host_output": [-0.08517, 0.60618, 0.07230, 0.06596],
+    "device_output": [-0.08517, 0.60618, 0.07230, 0.06596],
+    "agreement": "identical to 5 decimal places",
+    "host": "AMD Ryzen 5 5600, MinGW GCC 16.2.0, scalar"
+  },
+
+  "quantized_femd": {
+    "_what": "First quantized FEMD artifact the project has produced. Host measurement.",
+    "source_model": "tests/mnist.onnx (784-128-10)",
+    "weights_fp32_bytes": 407080,
+    "weights_int8_bytes": 102184,
+    "weight_reduction_pct": 74.9,
+    "artifact_fp32_bytes": 407570,
+    "artifact_int8_bytes": 103226,
+    "argmax_agrees_with_fp32": true,
+    "max_abs_logit_diff": 0.104,
+    "logit_span": 43.75,
+    "host_latency_fp32_us": 31.2,
+    "host_latency_int8_us": 69.0,
+    "_note": "INT8 is 2.2x SLOWER than FP32 on the host: dynamic activation quantization and dequant cost more than auto-vectorized FP32 saves on x86-64. Recorded because it is not the expected direction."
+  },
+
+  "zero_copy_weights": {
+    "_what": "fe_model_load (copies) vs fe_model_load_mem (aliases flash). Both webdemo models.",
+    "models": "mnist 784-32-10 INT8 + intent 512-64-10 INT8",
+    "copy_into_ram": {
+      "weight_arena_bytes": 60328,
+      "heap_free_wifi_up": 90316,
+      "load_ms": [5.7, 7.0],
+      "inference_us": { "digit": 2837, "text": 3079 }
+    },
+    "alias_from_flash": {
+      "weight_arena_bytes": 1296,
+      "heap_free_wifi_up": 155944,
+      "load_ms": [0.6, 0.3],
+      "inference_us": { "digit": 6126, "text": 7674 }
+    },
+    "tradeoff": "65 KB of RAM freed and a 10x faster load, against 2.2-2.5x slower inference: reading weights through the XIP flash cache costs cycles SRAM does not.",
+    "host_aliasing_rates": {
+      "int8_artifact": { "arena_before": 103272, "arena_after": 1448, "tensors_aliased": "3/4" },
+      "fp32_artifact": { "arena_before": 407592, "arena_after": 407520, "tensors_aliased": "1/4" }
+    },
+    "_note": "INT8 is byte-aligned so it always aliases. FP32 needs 4-byte alignment that the writer's payload offsets rarely satisfy; padding the writer would fix it but changes the format."
+  },
+
+  "language_model": {
+    "_what": "idf/chatdemo. Word-level neural n-gram, weights executing in place from flash.",
+    "architecture": "6-word context, one-hot per word, concatenated -> hidden -> vocabulary",
+    "corpora": {
+      "ferrite": {
+        "vocab": 326,
+        "hidden": 192,
+        "parameters": 438662,
+        "flash_weights_bytes": 440216,
+        "ram_bytes": 3072,
+        "act_planned_bytes": 4224,
+        "us_per_word": 101000
+      },
+      "reacher": {
+        "vocab": 605,
+        "hidden": 208,
+        "parameters": 881693,
+        "flash_weights_bytes": 884132,
+        "ram_bytes": 4316,
+        "act_planned_bytes": 6528,
+        "us_per_word": 205000
+      }
+    },
+    "_note": "884 KB of weights on a part with ~290 KB of DRAM. Only possible because the loader aliases rather than copies. Twice the parameters gives almost exactly twice the time per word, which is what a memory-bound scalar matmul should do."
+  },
+
+  "bugs_found_by_running_on_hardware": [
+    {
+      "commit": "1a1b7f9",
+      "what": "idf/demo declared FeGraph and FeRuntime as locals: 22424 B of stack frame against a 3584 B FreeRTOS task stack.",
+      "why_missed": "The esp CI leg compiles idf/demo and stops. A compile gate cannot catch a stack that is too small. The host build hides it because the same declarations are larger still (221200 B) but sit on a multi-megabyte stack."
+    },
+    {
+      "commit": "30a1967",
+      "what": "FEMD_MAX_SCALES was 64. Per-channel quantization emits one scale per output channel and MNIST's first layer needs 128, so fe_model_save rejected every quantized artifact with FE_ERR_SHAPE.",
+      "why_missed": "No quantized artifact had ever been written, so nothing exercised the path."
+    },
+    {
+      "commit": "74ea289",
+      "what": "ferrite-compile had no --quantize flag. It could reject a model with 'quantize the model and try again' while offering no way to do so.",
+      "why_missed": "The quantizer had only ever run against in-memory graphs in tests."
+    }
+  ],
+
+  "still_unmeasured": [
+    "E1: TFLM tensor-arena bisection trial count vs Ferrite's zero",
+    "E2: TFLM latency, RAM and flash on the same board and model",
+    "E3: full MNIST test-set accuracy measured on the device rather than the host",
+    "Energy per inference (needs a USB power meter)"
+  ]
+}

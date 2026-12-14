@@ -1,0 +1,28 @@
+# acousticferrite/firmware/sdkconfig.defaults
+#
+# Same settings idf/demo depends on, for the same reasons: IDF defaults to
+# -Og and to newlib's "nano" printf, and both would corrupt the measurements
+# this app exists to take.
+
+# -O2. Without this the latency figures describe an unoptimized build.
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# Full printf. Nano format drops %f, which every number here uses.
+CONFIG_NEWLIB_NANO_FORMAT=n
+
+# Pin the clock so latency is comparable run to run and board to board.
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=240
+
+# app_main holds no large locals, but the model header is large and the
+# default 3584-byte stack leaves no margin for printf's own frames.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
+# 1 kHz tick: the benchmark loop is short and should not be preempted on a
+# 100 Hz boundary mid-measurement.
+CONFIG_FREERTOS_HZ=1000
+
+# The FEMD blob is ~150 KB of .rodata on top of the app. The default 1 MB
+# factory partition holds it, but say so explicitly rather than discovering
+# it at flash time.
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y

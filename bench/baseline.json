@@ -1,0 +1,14 @@
+{
+  "bench": "bench_avx2 (model-independent microbench)",
+  "elem_avx2_checksum": 549756000000.0,
+  "elem_avx2_ms": 0.19,
+  "elem_naive_checksum": 549756000000.0,
+  "elem_naive_ms": 0.747,
+  "elem_speedup": 3.92,
+  "gemm_base_ms": 1.412,
+  "gemm_speedup": 15.65,
+  "gemm_transb_ms": 22.087,
+  "matmul_avx2_ms": 1.447,
+  "matmul_naive_ms": 6.919,
+  "matmul_speedup": 4.78
+}

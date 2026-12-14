@@ -1,0 +1,23 @@
+# idf/demo/sdkconfig.defaults — build settings the measurement demo depends on.
+#
+# These are not cosmetic. IDF defaults to -Og and to newlib's "nano" printf,
+# and both would silently corrupt the demo's output: -Og makes every latency
+# number meaningless, and nano-format prints nothing useful for %f.
+
+# -O2. Without this the benchmark measures an unoptimized build.
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# Full printf. Nano format drops %f support, which the demo uses for
+# latency and tensor values.
+CONFIG_NEWLIB_NANO_FORMAT=n
+
+# Pin the clock so latency is comparable run to run and board to board.
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ=240
+
+# app_main builds graphs on its stack; the 3584-byte default is tight.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
+# 1 kHz tick: the benchmark loop is short and should not be preempted on a
+# 100 Hz boundary mid-measurement.
+CONFIG_FREERTOS_HZ=1000
