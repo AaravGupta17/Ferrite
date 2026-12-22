@@ -22,6 +22,12 @@ struct FeRuntime {
     FeExecPlan  exec;          /* cached kernel resolution + memory plan */
 };
 
+/*
+ * Bind a graph to its weight and activation buffers. `weight_buf` may be the
+ * buffer the graph's weights were loaded into: the runtime's weight arena
+ * then starts after every weight, scale array and FP32 shadow the graph
+ * already keeps there, so nothing allocated later overwrites them.
+ */
 FeStatus fe_runtime_init(FeRuntime *rt, FeGraph *graph,
                           void *weight_buf,     size_t weight_size,
                           void *activation_buf, size_t activation_size);

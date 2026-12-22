@@ -3,6 +3,7 @@
 #include "im2col_ws.h"
 #include "op_check.h"
 #include <float.h>
+#include <math.h>
 
 /* Shared pooling driver; `is_max` selects the reduction. */
 static FeStatus pool2d(const FeTensor *in, FeTensor *out,
@@ -50,6 +51,11 @@ static FeStatus pool2d(const FeTensor *in, FeTensor *out,
                         }
                     }
                     if (!is_max) acc /= (float)(kh * kw);
+                    /* Nothing beat the seed: a window of NaNs is NaN, not
+                     * -FLT_MAX. (NaNs beside numbers are skipped.) */
+                    else if (acc == -FLT_MAX &&
+                             isnan(plane[oh * sh * W + ow * sw]))
+                        acc = NAN;
                     oplane[oh * OW + ow] = acc;
                 }
             }

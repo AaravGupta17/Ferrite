@@ -1,6 +1,9 @@
 /* optim/shape_infer.c — per-op shape-inference pass (Stage 12.1). */
 #include "shape_infer.h"
 #include "types.h"
+#include "im2col_ws.h"
+#include "log.h"
+#include <stdio.h>
 #include <string.h>
 
 static int is_known(const FeTensorEntry *e) {
@@ -53,11 +56,16 @@ static int rule_same_shape(FeGraph *g, FeNode *node) {
 
 static int rule_broadcast(FeGraph *g, FeNode *node) {
     FeTensorEntry *out = &g->tensors[node->outputs[0]];
-    if (is_known(out)) return 0;
     FeTensorEntry *a = &g->tensors[node->inputs[0]];
     FeTensorEntry *b = &g->tensors[node->inputs[1]];
     if (!is_known(a) || !is_known(b)) return 0;
-    return broadcast_shape(a, b, out);
+    /* Inputs that cannot broadcast are an error whatever shape the output
+     * declares, so they are checked even when there is nothing to infer. */
+    FeTensorEntry r = {0};
+    if (!broadcast_shape(a, b, &r)) return -1;
+    if (is_known(out)) return 0;
+    copy_shape(&r, out);
+    return 1;
 }
 
 static int rule_matmul(FeGraph *g, FeNode *node) {
@@ -65,7 +73,9 @@ static int rule_matmul(FeGraph *g, FeNode *node) {
     FeTensorEntry *B   = &g->tensors[node->inputs[1]];
     FeTensorEntry *out = &g->tensors[node->outputs[0]];
     if (is_known(out) || !is_known(A) || !is_known(B)) return 0;
-    if (A->ndim < 2 || B->ndim < 2 || A->shape[1] != B->shape[0])
+    /* The kernel is rank-2 only. A higher rank used to be inferred from its
+     * first two extents, a shape MatMul does not have. */
+    if (A->ndim != 2 || B->ndim != 2 || A->shape[1] != B->shape[0])
         return -1;                       /* K mismatch is a real error */
     int rs[2] = {A->shape[0], B->shape[1]};
     set_shape(out, 2, rs);
@@ -77,7 +87,7 @@ static int rule_linear(FeGraph *g, FeNode *node) {
     FeTensorEntry *W   = &g->tensors[node->inputs[1]];
     FeTensorEntry *out = &g->tensors[node->outputs[0]];
     if (is_known(out) || !is_known(A) || !is_known(W)) return 0;
-    if (A->shape[1] != W->shape[0]) return -1;
+    if (A->ndim != 2 || W->ndim != 2 || A->shape[1] != W->shape[0]) return -1;
     int rs[2] = {A->shape[0], W->shape[1]};
     set_shape(out, 2, rs);
     return 1;
@@ -117,12 +127,13 @@ static int rule_conv1d(FeGraph *g, FeNode *node) {
     FeTensorEntry *w   = &g->tensors[node->inputs[1]];
     FeTensorEntry *out = &g->tensors[node->outputs[0]];
     if (is_known(out) || !is_known(in) || !is_known(w)) return 0;
-    int L = in->shape[2];
-    int C_out = w->shape[0];
-    int K = w->shape[2];
+    if (in->ndim != 3 || w->ndim != 3) return -1;
     int pad    = node->attrs.conv1d.pad;
     int stride = node->attrs.conv1d.stride > 0 ? node->attrs.conv1d.stride : 1;
-    int rs[3] = { in->shape[0], C_out, (L - K + 2 * pad) / stride + 1 };
+    int ol;
+    if (!fe_conv_out_len(in->shape[2], w->shape[2], stride, pad, &ol))
+        return -1;
+    int rs[3] = { in->shape[0], w->shape[0], ol };
     set_shape(out, 3, rs);
     return 1;
 }
@@ -132,13 +143,16 @@ static int rule_conv2d(FeGraph *g, FeNode *node) {
     FeTensorEntry *w   = &g->tensors[node->inputs[1]];
     FeTensorEntry *out = &g->tensors[node->outputs[0]];
     if (is_known(out) || !is_known(in) || !is_known(w)) return 0;
-    int H = in->shape[2], W = in->shape[3];
-    int C_out = w->shape[0], KH = w->shape[2], KW = w->shape[3];
+    if (in->ndim != 4 || w->ndim != 4) return -1;
     int sh = node->attrs.conv2d.stride_h, sw = node->attrs.conv2d.stride_w;
     int ph = node->attrs.conv2d.pad_h,    pw = node->attrs.conv2d.pad_w;
-    int rs[4] = { in->shape[0], C_out,
-                  (H - KH + 2 * ph) / sh + 1,
-                  (W - KW + 2 * pw) / sw + 1 };
+    /* A zero stride used to divide by zero here, so a crafted model killed
+     * the process at load. fe_conv_out_len refuses it, a kernel larger than
+     * the padded input and int overflow, exactly as the kernels do. */
+    int oh, ow;
+    if (!fe_conv_out_len(in->shape[2], w->shape[2], sh, ph, &oh) ||
+        !fe_conv_out_len(in->shape[3], w->shape[3], sw, pw, &ow)) return -1;
+    int rs[4] = { in->shape[0], w->shape[0], oh, ow };
     set_shape(out, 4, rs);
     return 1;
 }
@@ -150,8 +164,11 @@ static int rule_pool(FeGraph *g, FeNode *node) {
     if (is_known(out) || !is_known(in) || (in->ndim != 3 && in->ndim != 4))
         return 0;
     int H = in->shape[in->ndim - 2], W = in->shape[in->ndim - 1];
-    int oh = (H - node->attrs.pool.kh) / node->attrs.pool.sh + 1;
-    int ow = (W - node->attrs.pool.kw) / node->attrs.pool.sw + 1;
+    int oh, ow;
+    if (node->attrs.pool.kh < 1 || node->attrs.pool.kw < 1 ||
+        !fe_conv_out_len(H, node->attrs.pool.kh, node->attrs.pool.sh, 0, &oh) ||
+        !fe_conv_out_len(W, node->attrs.pool.kw, node->attrs.pool.sw, 0, &ow))
+        return -1;
     int rs[FERRITE_MAX_DIMS];
     if (in->ndim == 4) {
         rs[0] = in->shape[0]; rs[1] = in->shape[1]; rs[2] = oh; rs[3] = ow;
@@ -180,9 +197,11 @@ static int rule_flatten(FeGraph *g, FeNode *node) {
     const FeDtype cdt = fe_dtype_size(in->dtype) ? in->dtype : DTYPE_INT8;
     size_t bytes;
     if (fe_shape_bytes(cdt, in->ndim, in->shape, &bytes) != FE_OK) return -1;
-    int total = 1;
-    for (int d = 0; d < in->ndim; d++) total *= in->shape[d];  /* fits: checked */
-    int rs[2] = { in->shape[0], total / in->shape[0] };
+    int axis = node->attrs.flatten.axis_code;
+    axis = axis == 0 ? 1 : axis > 0 ? axis - 1 : axis + in->ndim;
+    if (axis < 0 || axis > in->ndim) return -1;
+    int rs[2] = { 1, 1 };                          /* products fit: checked */
+    for (int d = 0; d < in->ndim; d++) rs[d >= axis] *= in->shape[d];
     if (fe_shape_bytes(cdt, 2, rs, &bytes) != FE_OK) return -1;
     set_shape(out, 2, rs);
     /* NEW-6: FLATTEN moves bytes and never converts them, so the output
@@ -202,11 +221,21 @@ static int rule_embedding(FeGraph *g, FeNode *node) {
     FeTensorEntry *table = &g->tensors[node->inputs[1]];
     FeTensorEntry *out   = &g->tensors[node->outputs[0]];
     if (is_known(out) || !is_known(idx) || !is_known(table)) return 0;
+    if (table->ndim != 2 || idx->ndim >= FERRITE_MAX_DIMS) return -1;
     int rs[FERRITE_MAX_DIMS];
     memcpy(rs, idx->shape, idx->ndim * sizeof(int));
     rs[idx->ndim] = table->shape[1];
     set_shape(out, idx->ndim + 1, rs);
     return 1;
+}
+
+/* "[d0,d1,...]" for diagnostics; cut short if it does not fit. */
+static const char *shape_str(const FeTensorEntry *e, char *buf, size_t cap) {
+    size_t n = (size_t)snprintf(buf, cap, "[");
+    for (int d = 0; d < e->ndim && n < cap; d++)
+        n += (size_t)snprintf(buf + n, cap - n, d ? ",%d" : "%d", e->shape[d]);
+    if (n < cap) snprintf(buf + n, cap - n, "]");
+    return buf;
 }
 
 FeStatus fe_infer_shapes(FeGraph *g) {
@@ -269,7 +298,19 @@ FeStatus fe_infer_shapes(FeGraph *g) {
                     r = rule_same_shape(g, node);
                     break;
             }
-            if (r < 0) return FE_ERR_SHAPE;   /* geometry contradiction */
+            if (r < 0) {                      /* geometry contradiction */
+                char s[2][96];
+                const FeTensorEntry *a = &g->tensors[node->inputs[0]];
+                const FeTensorEntry *b = &g->tensors[node->inputs[
+                    node->n_inputs > 1 ? 1 : 0]];
+                fe_log_error("shape inference: node '%s' cannot take inputs "
+                             "%s%s%s", node->name,
+                             shape_str(a, s[0], sizeof s[0]),
+                             node->n_inputs > 1 ? " and " : "",
+                             node->n_inputs > 1
+                                 ? shape_str(b, s[1], sizeof s[1]) : "");
+                return FE_ERR_SHAPE;
+            }
             if (r > 0) changed = 1;
         }
     }

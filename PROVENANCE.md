@@ -1,5 +1,7 @@
 # Provenance of this release tree
 
+> **This file describes the tree tagged `v0.1.0`.** Later commits on `main` edit files the validated firmware is built from (among them `graph/graph.c`, `runtime/engine.c`, `ops/` and `optim/`), so those files no longer match the manifest below. The ESP32-S3 results have not been re-run on the changed sources; to check or reproduce them, use `git checkout v0.1.0`.
+
 This tree was assembled from commit `93ff0ca51f2676a05bf2b428c1f70a349ddbbd8e` (`93ff0ca`) of the authors' development repository (branch `release/v0.1.0-rc.1`), plus documentation, checker and build/CI changes made after that commit and before release. The development repository also holds research notes, papers and other internal material that is not part of Ferrite; that material was left out.
 
 The 2026-12-10 post-commit firmware rebuild and the reference manifests refer to `93ff0ca`. That hash does not exist in this repository's history; this file is the mapping. The 2026-12-08 ESP32-S3 runs used earlier firmware (`1ae3d3b-dirty`, see `docs/validation-evidence.md`). The 2026-12-14 run used firmware built from a clean checkout of this release tree's firmware sources, which match the manifest below.

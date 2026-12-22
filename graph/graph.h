@@ -130,6 +130,11 @@ struct FeNode {
         struct { float eps; }                batchnorm;
         struct { int transA, transB; float alpha, beta; } gemm;
         struct { int num_heads; }            multihead;
+        /* Flatten axis, coded so that a zeroed union keeps meaning the ONNX
+         * default: 0 = axis 1, n > 0 = axis n - 1, n < 0 = axis n (from the
+         * end). Only shape inference reads it: the bytes never change, and a
+         * FEMD artifact stores the resolved shape. */
+        struct { int axis_code; }            flatten;
     } attrs;
 
     /* Kernel workspace, bound by fe_plan_apply from a v2 plan: scratch
@@ -162,7 +167,8 @@ void     fe_graph_init(FeGraph *g);
 /* --- Building the graph --- */
 
 /*
- * Register a tensor with the graph. Returns its index, or -1 on failure.
+ * Register a tensor with the graph. Returns its index, or -1 on failure
+ * (registry full, or ndim outside [0, FERRITE_MAX_DIMS]).
  * Shape may be {0} if unknown at build time (inferred later).
  */
 int fe_graph_add_tensor(FeGraph *g, const char *name,

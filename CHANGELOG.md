@@ -20,6 +20,37 @@ All notable changes to Ferrite's public C API are documented here, per the
   inserted or renumbered), new compile-time options, or documentation changes.
 - **Patch** (PATCH bump): internal fixes that do not touch the public API.
 
+## [Unreleased]
+
+**Added**
+
+- `fe_sub_broadcast`, `fe_mul_broadcast`, `fe_div_broadcast` and
+  `fe_pow_broadcast`; the engine and constant folding broadcast all five binary
+  operators.
+- `FeNode.attrs.flatten.axis_code` (a union member; `FeNode` keeps its size).
+- ONNX: scalar (0-D) initializers, `Conv` without `kernel_shape`, `Conv`
+  `auto_pad` (`VALID`; `SAME_*` with stride 1 and an odd kernel), `Flatten` `axis`.
+- An FEMD fuzzer (`fuzz/fuzz_femd.c`) and its seed corpus.
+
+**Fixed**
+
+- A zero stride in a Conv or pool divided by zero while loading.
+- The declared graph output is returned even when dead nodes sort after it.
+- `fe_runtime_init`, given the buffer the weights were loaded into, no longer
+  overwrites them (seen with FP16/BF16 weights).
+- ReLU, MaxPool and the INT8/INT16 matmuls no longer hide a NaN.
+- Dead-code elimination no longer copies the whole graph onto the stack.
+- `fe_graph_add_tensor`, `fe_graph_add_node` and `fe_graph_topo_sort` refuse
+  out-of-range ranks, counts and indices.
+- Builds with quantization, the profiler, the importer, the optimiser, the thread
+  pool or FLOAT64 switched off build and pass their tests.
+
+**Changed**
+
+- The importer refuses models it used to load and compute differently from ONNX:
+  see "Limitations" in the README.
+- `fe_quantize*` return `FE_ERR_BOUNDS` for input holding a NaN or an infinity.
+
 ## [0.1.0] - 2026-12-14
 
 Tagged as `v0.1.0` (commit `b15bacb`).

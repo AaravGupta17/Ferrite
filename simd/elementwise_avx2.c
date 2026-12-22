@@ -11,10 +11,13 @@ void fe_relu_avx2(const float *in, float *out, int n) {
     for (; i + VEC_W <= n; i += VEC_W) {
         __m256 x = _mm256_loadu_ps(in + i);
         __m256 zero = _mm256_setzero_ps();
-        __m256 r = _mm256_max_ps(x, zero);
+        /* maxps returns its second operand when either is NaN: x must come
+         * second, or a NaN activation silently becomes 0. */
+        __m256 r = _mm256_max_ps(zero, x);
+        r = _mm256_add_ps(r, zero);            /* -0 becomes +0 */
         _mm256_storeu_ps(out + i, r);
     }
-    for (; i < n; i++) out[i] = in[i] > 0.0f ? in[i] : 0.0f;
+    for (; i < n; i++) out[i] = (in[i] < 0.0f ? 0.0f : in[i]) + 0.0f;
 }
 
 void fe_add_avx2(const float *a, const float *b, float *out, int n) {

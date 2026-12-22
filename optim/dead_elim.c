@@ -120,27 +120,29 @@ FeStatus fe_pass_dead_elim(FeGraph *g) {
     if (new_n_nodes == g->n_nodes && new_n_tensors == g->n_tensors)
         return FE_OK;
 
-    FeNode  new_nodes [FE_MAX_NODES];
-    FeTensorEntry new_tensors[FE_MAX_TENSORS];
-
+    /* In place: both maps keep the order and never move an entry up
+     * (map[i] <= i), so each slot is read before anything overwrites it. A
+     * second copy of both registries used to live on the stack here, which
+     * overflowed it once FE_MAX_NODES / FE_MAX_TENSORS were raised. */
     for (int i = 0; i < g->n_nodes; i++) {
         if (!live[i]) continue;
-        FeNode *src = &g->nodes[i];
-        FeNode *dst = &new_nodes[node_map[i]];
-        memcpy(dst, src, sizeof(FeNode));
-        for (int k = 0; k < src->n_inputs; k++)
-            dst->inputs[k] = tensor_map[src->inputs[k]];
-        for (int o = 0; o < src->n_outputs; o++)
-            dst->outputs[o] = tensor_map[src->outputs[o]];
+        FeNode *dst = &g->nodes[node_map[i]];
+        if (node_map[i] != i) *dst = g->nodes[i];
+        for (int k = 0; k < dst->n_inputs; k++)
+            dst->inputs[k] = tensor_map[dst->inputs[k]];
+        for (int o = 0; o < dst->n_outputs; o++)
+            dst->outputs[o] = tensor_map[dst->outputs[o]];
     }
-    for (int t = 0; t < g->n_tensors; t++) {
-        if (!keep_tensor[t]) continue;
-        memcpy(&new_tensors[tensor_map[t]], &g->tensors[t],
-               sizeof(FeTensorEntry));
-    }
+    for (int t = 0; t < g->n_tensors; t++)
+        if (keep_tensor[t] && tensor_map[t] != t)
+            g->tensors[tensor_map[t]] = g->tensors[t];
 
-    memcpy(g->nodes,   new_nodes,   sizeof(g->nodes));
-    memcpy(g->tensors, new_tensors, sizeof(g->tensors));
+    /* Slots past the new counts must read as never used: later add_node /
+     * add_tensor calls fill only the fields they are given. */
+    memset(&g->nodes[new_n_nodes], 0,
+           (size_t)(g->n_nodes - new_n_nodes) * sizeof(FeNode));
+    memset(&g->tensors[new_n_tensors], 0,
+           (size_t)(g->n_tensors - new_n_tensors) * sizeof(FeTensorEntry));
     g->n_nodes   = new_n_nodes;
     g->n_tensors = new_n_tensors;
     g->topo_valid = 0;

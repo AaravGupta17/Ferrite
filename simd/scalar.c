@@ -9,7 +9,8 @@
 
 static void relu_scalar(const float *in, float *out, int n) {
     for (int i = 0; i < n; i++)
-        out[i] = in[i] > 0.0f ? in[i] : 0.0f;
+        out[i] = (in[i] < 0.0f ? 0.0f : in[i]) + 0.0f;   /* NaN stays NaN,
+                                                          * -0 becomes +0 */
 }
 
 static void add_scalar(const float *a, const float *b, float *out, int n) {

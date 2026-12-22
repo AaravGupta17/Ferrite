@@ -2,10 +2,11 @@
 #include "ops.h"
 #include "backend.h"
 #include "op_check.h"
+#include <math.h>
 #include <stdint.h>
 #include <string.h>
 
-typedef enum { OP_ADD, OP_SUB, OP_MUL, OP_DIV } ElemOp;
+typedef enum { OP_ADD, OP_SUB, OP_MUL, OP_DIV, OP_POW } ElemOp;
 
 /*
  * NEW-4: the output's n floats [o, o + span) against one input's
@@ -76,6 +77,7 @@ static FeStatus elementwise_binary(const FeTensor *a, const FeTensor *b,
             else          for (int i = 0; i < n; i++) po[i] = pa[i] * pb[i];
             break;
         case OP_DIV: for (int i = 0; i < n; i++) po[i] = pa[i] / pb[i]; break;
+        case OP_POW: return FE_ERR_SHAPE;   /* equal shapes: fe_pow (math.c) */
     }
     return FE_OK;
 }
@@ -101,8 +103,8 @@ static int ranges_overlap(const void *p, size_t sp, const void *q, size_t sq) {
 }
 
 /*
- * Multidirectional (NumPy / ONNX) broadcast Add: the shape rule
- * fe_infer_shapes applies to FE_OP_ADD (optim/shape_infer.c,
+ * Multidirectional (NumPy / ONNX) broadcast a (op) b: the shape rule
+ * fe_infer_shapes applies to ADD, SUB, MUL, DIV and POW (optim/shape_infer.c,
  * broadcast_shape), executed. Shapes are aligned from the right, a missing
  * leading axis counts as 1, two extents are compatible when equal or when
  * either is 1, and the output extent is the other one (so 1 with 0 gives
@@ -119,7 +121,8 @@ static int ranges_overlap(const void *p, size_t sp, const void *q, size_t sq) {
  * the output index, read before it is written). Any other overlap is
  * FE_ERR_SHAPE before anything is written.
  */
-FeStatus fe_add_broadcast(const FeTensor *a, const FeTensor *b, FeTensor *out) {
+static FeStatus broadcast_binary(const FeTensor *a, const FeTensor *b,
+                                 FeTensor *out, ElemOp op) {
     if (!a || !b || !out) return FE_ERR_NULL;
     int na, nb, no;
     FeStatus s = fe_op_dense(a, DTYPE_FLOAT32, 0, &na);
@@ -177,11 +180,27 @@ FeStatus fe_add_broadcast(const FeTensor *a, const FeTensor *b, FeTensor *out) {
     for (int base = 0; base < no; base += inner) {
         const float *ra_row = pa + oa, *rb_row = pb + ob;
         float *ro = po + base;
-        if (ia && ib)
-            for (int j = 0; j < inner; j++) ro[j] = ra_row[j] + rb_row[j];
-        else
-            for (int j = 0; j < inner; j++)
-                ro[j] = ra_row[(size_t)j * ia] + rb_row[(size_t)j * ib];
+#define ROW(expr) do {                                                  \
+            if (ia && ib)                                               \
+                for (int j = 0; j < inner; j++) {                       \
+                    const float x = ra_row[j], y = rb_row[j];           \
+                    ro[j] = (expr);                                     \
+                }                                                       \
+            else                                                        \
+                for (int j = 0; j < inner; j++) {                       \
+                    const float x = ra_row[(size_t)j * ia];             \
+                    const float y = rb_row[(size_t)j * ib];             \
+                    ro[j] = (expr);                                     \
+                }                                                       \
+        } while (0)
+        switch (op) {
+            case OP_ADD: ROW(x + y);      break;
+            case OP_SUB: ROW(x - y);      break;
+            case OP_MUL: ROW(x * y);      break;
+            case OP_DIV: ROW(x / y);      break;
+            case OP_POW: ROW(powf(x, y)); break;
+        }
+#undef ROW
         for (int d = nd - 2; d >= 0; d--) {
             oa += sa[d];
             ob += sb[d];
@@ -192,6 +211,22 @@ FeStatus fe_add_broadcast(const FeTensor *a, const FeTensor *b, FeTensor *out) {
         }
     }
     return FE_OK;
+}
+
+FeStatus fe_add_broadcast(const FeTensor *a, const FeTensor *b, FeTensor *out) {
+    return broadcast_binary(a, b, out, OP_ADD);
+}
+FeStatus fe_sub_broadcast(const FeTensor *a, const FeTensor *b, FeTensor *out) {
+    return broadcast_binary(a, b, out, OP_SUB);
+}
+FeStatus fe_mul_broadcast(const FeTensor *a, const FeTensor *b, FeTensor *out) {
+    return broadcast_binary(a, b, out, OP_MUL);
+}
+FeStatus fe_div_broadcast(const FeTensor *a, const FeTensor *b, FeTensor *out) {
+    return broadcast_binary(a, b, out, OP_DIV);
+}
+FeStatus fe_pow_broadcast(const FeTensor *a, const FeTensor *b, FeTensor *out) {
+    return broadcast_binary(a, b, out, OP_POW);
 }
 
 /* in ops/elementwise.c, alongside the tensor-tensor versions */

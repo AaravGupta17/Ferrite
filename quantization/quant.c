@@ -8,6 +8,14 @@
 #include <assert.h>
 #include <stdio.h>
 
+/* An integer type has no NaN and no infinity, and converting one is
+ * undefined behaviour, so the quantizers refuse data that holds any. */
+static int all_finite(const float *x, int n) {
+    for (int i = 0; i < n; i++)
+        if (!isfinite(x[i])) return 0;
+    return 1;
+}
+
 FeStatus fe_quantize(const FeTensor *in, FeTensor *out,
                       FeQuantParams *params) {
     if (!in || !out || !params) return FE_ERR_NULL;
@@ -23,6 +31,7 @@ FeStatus fe_quantize(const FeTensor *in, FeTensor *out,
 
     const float *src = (const float *)in->data;
     int8_t      *dst = (int8_t *)out->data;
+    if (!all_finite(src, n)) return FE_ERR_BOUNDS;
 
     float max_abs = 0.0f;
     for (int i = 0; i < n; i++) {
@@ -82,8 +91,13 @@ FeStatus fe_matmul_int8(const FeTensor *A, const FeTensor *B, FeTensor *C) {
     }
 
     FeQuantParams pA, pB;
-    fe_quantize(A, Aq, &pA);
-    fe_quantize(B, Bq, &pB);
+    vs = fe_quantize(A, Aq, &pA);
+    if (vs == FE_OK) vs = fe_quantize(B, Bq, &pB);
+    if (vs != FE_OK) {
+        fe_tensor_free(Aq);
+        fe_tensor_free(Bq);
+        return vs;
+    }
 
     const int8_t *a = (const int8_t *)Aq->data;
     const int8_t *b = (const int8_t *)Bq->data;
@@ -123,6 +137,7 @@ FeStatus fe_quantize_per_channel(const FeTensor *in, FeTensor *out,
     int N = in->shape[1];
     const float *src = (const float *)in->data;
     int8_t      *dst = (int8_t *)out->data;
+    if (!all_finite(src, K * N)) return FE_ERR_BOUNDS;
 
     for (int j = 0; j < N; j++) scales[j] = 0.0f;
     for (int k = 0; k < K; k++)
@@ -189,6 +204,7 @@ FeStatus fe_quantize_per_channel_16(const FeTensor *in, FeTensor *out,
     int N = in->shape[1];
     const float  *src = (const float  *)in->data;
     int16_t      *dst = (int16_t *)out->data;
+    if (!all_finite(src, K * N)) return FE_ERR_BOUNDS;
 
     for (int j = 0; j < N; j++) scales[j] = 0.0f;
     for (int k = 0; k < K; k++)
@@ -230,8 +246,14 @@ FeStatus fe_matmul_int8_per_channel(const FeTensor *A, const FeTensor *B,
     }
 
     FeQuantParams pA;
-    fe_quantize(A, Aq, &pA);
-    fe_quantize_per_channel(B, Bq, b_scales);
+    vs = fe_quantize(A, Aq, &pA);
+    if (vs == FE_OK) vs = fe_quantize_per_channel(B, Bq, b_scales);
+    if (vs != FE_OK) {
+        fe_tensor_free(Aq);
+        fe_tensor_free(Bq);
+        free(b_scales);
+        return vs;
+    }
 
     const int8_t *a = (const int8_t *)Aq->data;
     const int8_t *b = (const int8_t *)Bq->data;
@@ -309,9 +331,11 @@ static FeStatus matmul_int8_core(const FeTensor *A, const FeTensor *Wq,
             float q = roundf(a[i * K + k] * inv_scale_a);
             if (q >  127.0f) q =  127.0f;
             if (q < -127.0f) q = -127.0f;
-            int8_t qa = (int8_t)q;
+            /* q stays a float. For finite input each product is the same
+             * number, rounded once either way; a NaN activation reaches the
+             * output instead of an undefined conversion to int8_t. */
             for (int j = 0; j < N; j++)
-                c[i * N + j] += (float)(qa * (int)w[k * N + j]);
+                c[i * N + j] += q * (float)w[k * N + j];
         }
         for (int j = 0; j < N; j++) {
             c[i * N + j] = c[i * N + j] * scale_a * w_scales[j];
@@ -377,6 +401,7 @@ FeStatus fe_quantize_int16(const FeTensor *in, FeTensor *out,
     if (n_out != n) return FE_ERR_SHAPE;
     const float *src = (const float *)in->data;
     int16_t *dst = (int16_t *)out->data;
+    if (!all_finite(src, n)) return FE_ERR_BOUNDS;
 
     float max_abs = 0.0f;
     for (int i = 0; i < n; i++) {
@@ -453,9 +478,11 @@ static FeStatus matmul_int16_core(const FeTensor *A, const FeTensor *Wq,
             float q = roundf(a[i * K + k] * inv_scale_a);
             if (q >  32767.0f) q =  32767.0f;
             if (q < -32767.0f) q = -32767.0f;
-            int16_t qa = (int16_t)q;
+            /* q stays a float. For finite input each product is the same
+             * number, rounded once either way; a NaN activation reaches the
+             * output instead of an undefined conversion to int16_t. */
             for (int j = 0; j < N; j++)
-                c[i * N + j] += (float)(qa * (int)w[k * N + j]);
+                c[i * N + j] += q * (float)w[k * N + j];
         }
         for (int j = 0; j < N; j++) {
             c[i * N + j] = c[i * N + j] * scale_a * w_scales[j];
@@ -564,10 +591,13 @@ static FeStatus repack_linear_weights_core(FeGraph *g, FeArena *arena,
         FeTensor *q = fe_tensor_alloc(q_dtype, 2, e->shape);
         if (!q) return FE_ERR_NOMEM;
 
-        if (q_dtype == DTYPE_INT16)
-            fe_quantize_per_channel_16(e->tensor, q, scales);
-        else
-            fe_quantize_per_channel(e->tensor, q, scales);
+        FeStatus s = q_dtype == DTYPE_INT16
+            ? fe_quantize_per_channel_16(e->tensor, q, scales)
+            : fe_quantize_per_channel(e->tensor, q, scales);
+        if (s != FE_OK) {                /* e.g. a NaN weight: left as it was */
+            fe_tensor_free(q);
+            return s;
+        }
 
         /* Repack the weight into its own existing buffer (in place — the
          * arena was sized for the float data, so there is room). */
@@ -701,7 +731,11 @@ FeStatus fe_quantize_weights(FeGraph *g,
         int n = fe_tensor_numel(e->tensor);
         FeTensor *q = fe_tensor_alloc(DTYPE_INT8, e->ndim, e->shape);
         if (!q) return FE_ERR_NOMEM;
-        fe_quantize(e->tensor, q, &params[idx++]);
+        FeStatus s = fe_quantize(e->tensor, q, &params[idx++]);
+        if (s != FE_OK) {
+            fe_tensor_free(q);
+            return s;
+        }
 
         /* Repack in place: the INT8 data is 1/4 the size, so it fits in the
          * weight's own buffer whether that buffer is malloc- or arena-backed.

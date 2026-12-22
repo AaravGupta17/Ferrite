@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
+#include <stdint.h>
 
 /*
  * The engine owns the runtime lifecycle (arena binding, weight allocation,
@@ -12,6 +13,41 @@
  * pointers at plan-build time and run as a flat array, with the memory
  * plan cached and re-applied per run.
  */
+
+/* Bytes of the arena's buffer, from its base, that [p, p + n) reaches. */
+static size_t arena_extent(const FeArena *a, const void *p, size_t n) {
+    const uintptr_t base = (uintptr_t)a->base, q = (uintptr_t)p;
+    if (!p || q < base || q - base >= a->size) return 0;
+    const size_t off = (size_t)(q - base);
+    return n > a->size - off ? a->size : off + n;
+}
+
+/* fe_onnx_load puts the weights in the caller's buffer, and that same buffer
+ * is then handed to fe_runtime_init. Starting its arena at offset 0 made the
+ * first later allocation (the FP32 shadow of an FP16/BF16 weight, a weight
+ * still unbound, quantization scales) overwrite the first loaded weights
+ * without a word. Start past everything the graph already keeps there. */
+static void reserve_bound_weights(FeArena *a, const FeGraph *g) {
+    size_t used = a->offset;
+#define KEEP(p, n) do { size_t e_ = arena_extent(a, (p), (n)); \
+                        if (e_ > used) used = e_; } while (0)
+    for (int i = 0; i < g->n_tensors; i++) {
+        const FeTensorEntry *e = &g->tensors[i];
+        if (!e->is_weight) continue;
+        if (e->tensor) {
+            KEEP(e->tensor, sizeof *e->tensor);
+            KEEP(e->tensor->data, e->tensor->nbytes);
+        }
+        if (e->shadow) {
+            KEEP(e->shadow, sizeof *e->shadow);
+            KEEP(e->shadow->data, e->shadow->nbytes);
+        }
+        if (e->scales) KEEP(e->scales, (size_t)e->n_scales * sizeof(float));
+    }
+#undef KEEP
+    a->offset = used;
+    if (a->peak < used) a->peak = used;
+}
 
 FeStatus fe_runtime_init(FeRuntime *rt, FeGraph *graph,
                           void *weight_buf,     size_t weight_size,
@@ -26,6 +62,7 @@ FeStatus fe_runtime_init(FeRuntime *rt, FeGraph *graph,
     FeStatus s;
     s = fe_arena_init(&rt->weight_arena,     weight_buf,     weight_size);
     if (s != FE_OK) return s;
+    reserve_bound_weights(&rt->weight_arena, graph);
     s = fe_arena_init(&rt->activation_arena, activation_buf, activation_size);
     if (s != FE_OK) return s;
 

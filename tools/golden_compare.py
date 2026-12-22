@@ -83,7 +83,7 @@ MODELS = {
     "torch_linear_nobias.onnx": ([3, 16], [3, 8]),
 }
 
-# Written by golden_gen.py only when torch is installed; skipped if absent.
+# Written by golden_gen.py only when torch and onnxscript are installed; skipped if absent.
 OPTIONAL_MODELS = set(TORCH_MODELS)
 
 
@@ -140,7 +140,7 @@ def compare(model_name, run_model, atol, rtol):
     else:
         model_path = EXTRA_PATHS.get(model_name, OUTDIR / model_name)
     if model_name in OPTIONAL_MODELS and not Path(model_path).exists():
-        print(f"  SKIP {model_name:<12} (not generated: torch not installed)")
+        print(f"  SKIP {model_name:<12} (not generated: needs torch + onnxscript)")
         return True
     atol = ATOL_OVERRIDE.get(model_name, atol)
     in_shape, out_shape = MODELS[model_name]

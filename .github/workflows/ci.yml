@@ -128,7 +128,7 @@ jobs:
         run: ctest --test-dir build-tsan -R '^test_plan_ws$' --output-on-failure
 
   fuzz:
-    name: ONNX parser fuzz (libFuzzer)
+    name: ONNX and FEMD fuzz (libFuzzer)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -137,7 +137,7 @@ jobs:
       - name: Configure (Clang)
         run: cmake -S . -B build-fuzz -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=Debug -DFERRITE_FUZZ=ON
       - name: Build fuzzer
-        run: cmake --build build-fuzz --target fuzz_onnx_fuzzer
+        run: cmake --build build-fuzz --target fuzz_onnx_fuzzer fuzz_femd_fuzzer
       - name: Fuzz (time-boxed)
         continue-on-error: false
         run: |
@@ -146,6 +146,11 @@ jobs:
             -max_total_time=120 \
             -timeout=10 \
             -max_len=65536 \
+            -artifact_prefix=build-fuzz/artifacts/
+          UBSAN_OPTIONS=halt_on_error=1 ./build-fuzz/fuzz_femd_fuzzer fuzz/corpus_femd \
+            -max_total_time=60 \
+            -timeout=10 \
+            -max_len=8192 \
             -artifact_prefix=build-fuzz/artifacts/
       - name: Surface crashes if any
         if: failure()

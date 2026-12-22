@@ -70,6 +70,10 @@ FeStatus fe_pass_fuse_conv_bn(FeGraph *g, FeArena *arena) {
         const float *mean = weight_data(g, bn->inputs[3]);
         const float *var  = weight_data(g, bn->inputs[4]);
         if (!gamm || !beta || !mean || !var) continue;
+        /* The conv's own weight and bias must be constants too: a computed
+         * one has no data yet, and was dereferenced here as NULL. */
+        if (!weight_data(g, conv->inputs[1]) ||
+            (conv->n_inputs > 2 && !weight_data(g, conv->inputs[2]))) continue;
         if (g->tensors[bn->inputs[1]].shape[0] != C_out ||
             g->tensors[bn->inputs[2]].shape[0] != C_out ||
             g->tensors[bn->inputs[3]].shape[0] != C_out ||

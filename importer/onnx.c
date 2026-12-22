@@ -2,6 +2,7 @@
 #include "onnx.h"
 #include "tensor.h"
 #include "optim.h"
+#include "shape_infer.h"
 #include "log.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,6 +28,15 @@
 typedef struct {
     unsigned char io[FE_MAX_TENSORS];
     int           data_type[FE_MAX_TENSORS];
+
+    /* Per node, by registry index, for the checks that need the whole graph
+     * (weights, ranks, opset) and so cannot run while the node is parsed. */
+    int           conv_kernel[FE_MAX_NODES][2]; /* kernel_shape; 0 = absent */
+    unsigned char conv_rank_open[FE_MAX_NODES]; /* Conv: rank not stated */
+    unsigned char softmax_no_axis[FE_MAX_NODES];
+    int           ln_axis[FE_MAX_NODES];        /* LayerNormalization axis */
+
+    uint64_t      opset;     /* default-domain opset version; 0 = not given */
 } FeOnnxCtx;
 
 /* Marks an ONNX input or output given as "" (an omitted optional slot)
@@ -594,10 +604,12 @@ static FeStatus parse_initializer(FePbReader *r, FeGraph *g,
                   (other & FE_TP_INT64)  ? "int64_data"  :
                   (other & FE_TP_DOUBLE) ? "double_data" :
                   (other & FE_TP_UINT64) ? "uint64_data" : "string_data");
-    if (!err[0] && ndim == 0)
-        /* A 0-D (scalar) tensor has no dims field. The registry, the arena
-         * allocator and the kernels all assume rank >= 1. */
-        INIT_FAIL("is a 0-D (scalar) tensor, which is not supported");
+    /* A 0-D (scalar) tensor has no dims field. The registry, the arena
+     * allocator and the kernels all assume rank >= 1, so it is stored as
+     * [1]: under broadcasting (Add ... Pow, Gemm's C), the only place the
+     * supported operators accept a scalar, the two mean the same. The
+     * payload checks below still require exactly one element. */
+    if (!err[0] && ndim == 0) dims[ndim++] = 1;
     /* Every dim is in [1, 2^20], so a running product capped at 2^28 can
      * never overflow int64 (2^28 * 2^20 < 2^63), and numel * 4 fits in
      * size_t. */
@@ -684,7 +696,9 @@ static FeStatus parse_initializer(FePbReader *r, FeGraph *g,
 /* Node attributes                                                     */
 /* ------------------------------------------------------------------ */
 
-#define FE_MAX_ATTRIBUTES 8
+/* No operator Ferrite maps has this many; a node listing more is refused,
+ * since dropping the excess could drop one that matters. */
+#define FE_MAX_ATTRIBUTES 32
 
 /*
  * AttributeProto field numbers:
@@ -701,7 +715,7 @@ typedef struct {
     char name[64];
     int  ints[FE_ATTR_MAX_INTS];
     int  n_ints;
-    int  ints_lossy;   /* a value was dropped (count) or out of int range */
+    int  ints_lossy;   /* a value (of ints, or i) was dropped or out of range */
     int  int_val;
     float float_val;
     int  has_i;
@@ -758,7 +772,13 @@ static void parse_attr(FePbReader *r, FeAttr *a) {
                 a->has_f = 1;
                 break;
             }
-            case 3: a->int_val = (int)fe_pb_varint(r); a->has_i = 1; break;
+            case 3: { /* i: narrowed only if it fits (2^32 + 1 is not 1) */
+                int64_t v = (int64_t)fe_pb_varint(r);
+                if (v < INT_MIN || v > INT_MAX) a->ints_lossy = 1;
+                else a->int_val = (int)v;
+                a->has_i = 1;
+                break;
+            }
             case 4: { /* s — bytes. Only short enum-like strings are used
                        * (Gelu 'approximate'); a longer one is flagged so a
                        * consumer refuses it rather than reading a prefix. */
@@ -817,13 +837,24 @@ static void parse_attr(FePbReader *r, FeAttr *a) {
     }
 }
 
-/* Integer-list attributes that apply_attr() reads. A lossy one would change
- * the computation, so it is refused; a lossy attribute Ferrite ignores is
- * left alone, as unknown attributes always are. */
+/* Integer attributes the importer reads. A lossy one would change the
+ * computation, so it is refused; a lossy attribute Ferrite ignores is left
+ * alone, as unknown attributes always are. */
 static int attr_ints_used(const FeAttr *a) {
-    return strcmp(a->name, "pads") == 0 || strcmp(a->name, "strides") == 0 ||
-           strcmp(a->name, "kernel_shape") == 0 ||
-           strcmp(a->name, "dilations") == 0;
+    static const char *const used[] = {
+        "pads", "strides", "kernel_shape", "dilations", "perm", "axis",
+        "group", "num_groups", "ceil_mode", "training_mode", "transA",
+        "transB" };
+    for (size_t k = 0; k < sizeof used / sizeof *used; k++)
+        if (strcmp(a->name, used[k]) == 0) return 1;
+    return 0;
+}
+
+static const FeAttr *find_attr(const FeAttr *attrs, int n, const char *name) {
+    const FeAttr *a = NULL;
+    for (int i = 0; i < n; i++)
+        if (strcmp(attrs[i].name, name) == 0) a = &attrs[i];
+    return a;
 }
 
 /* Apply one parsed attribute to a node whose op is already known.
@@ -880,15 +911,7 @@ static void apply_attr(FeNode *node, FeOpType op,
                     node->attrs.pool.sh = a->ints[0];
                     node->attrs.pool.sw = a->ints[0];
                 }
-                if (strcmp(a->name, "pads") == 0 && a->n_ints > 0) {
-                    int nonzero = 0;
-                    for (int k = 0; k < a->n_ints; k++)
-                        if (a->ints[k] != 0) nonzero = 1;
-                    if (nonzero)
-                        fprintf(stderr,
-                                "ONNX: warning: pool 'pads' not supported, "
-                                "ignoring\n");
-                }
+                /* nonzero pads: refused by check_node_attrs */
                 break;
             default: break;
         }
@@ -933,6 +956,11 @@ static void apply_attr(FeNode *node, FeOpType op,
                 node->attrs.groupnorm.eps = a->float_val;
             if (strcmp(a->name, "num_groups") == 0 && a->has_i)
                 node->attrs.groupnorm.groups = a->int_val;
+            break;
+        case FE_OP_FLATTEN:
+            if (strcmp(a->name, "axis") == 0 && a->has_i)
+                node->attrs.flatten.axis_code =     /* see graph.h */
+                    a->int_val >= 0 ? a->int_val + 1 : a->int_val;
             break;
         case FE_OP_SOFTMAX:
             /* Engine computes softmax over the last axis always. ONNX writes
@@ -1092,6 +1120,156 @@ static FeStatus resolve_omitted_slots(FeOpType op, const char *op_str,
 }
 
 /*
+ * Every supported operator has a fixed input count, apart from a few
+ * optional trailing inputs. A node with too few used to read registry
+ * entry 0 in place of the missing one (Add(x) computed x + tensor 0), and
+ * extra inputs were ignored.
+ */
+static FeStatus check_arity(FeOpType op, const char *op_str,
+                            const char *node_name, int n_in, int n_out) {
+    int lo = 1, hi = 1;
+    switch (op) {
+        case FE_OP_MATMUL: case FE_OP_ADD: case FE_OP_SUB: case FE_OP_MUL:
+        case FE_OP_DIV: case FE_OP_POW:
+            lo = hi = 2; break;
+        case FE_OP_LINEAR: case FE_OP_CONV1D: case FE_OP_CONV2D:
+        case FE_OP_LAYERNORM:                    /* bias checked by itself */
+            lo = 2; hi = 3; break;
+        case FE_OP_GROUPNORM: lo = hi = 3; break;
+        case FE_OP_BATCHNORM: lo = hi = 5; break;
+        default: break;
+    }
+    if (n_in < lo || n_in > hi) {
+        fprintf(stderr, "ONNX: %s '%s': expected %d%s input(s), got %d\n",
+                op_str, node_name, lo, hi > lo ? " or 3" : "", n_in);
+        return FE_ERR_SHAPE;
+    }
+    if (n_out < 1) {
+        fprintf(stderr, "ONNX: %s '%s' has no output\n", op_str, node_name);
+        return FE_ERR_SHAPE;
+    }
+    return FE_OK;
+}
+
+static FeStatus attr_reject(const char *op_str, const char *node_name,
+                            const char *why) {
+    fprintf(stderr, "ONNX: %s '%s': %s\n", op_str, node_name, why);
+    return FE_ERR_SHAPE;
+}
+
+/*
+ * Attributes that change the result but that no Ferrite kernel implements.
+ * Each was once ignored (some with a warning), so the model loaded and
+ * computed something else. A value equal to the operator's default changes
+ * nothing and is accepted.
+ */
+static FeStatus check_node_attrs(FeOpType op, const char *op_str,
+                                 const char *node_name,
+                                 const FeAttr *attrs, int n_attrs) {
+    const int conv = op == FE_OP_CONV1D || op == FE_OP_CONV2D;
+    const int pool = op == FE_OP_MAXPOOL || op == FE_OP_AVGPOOL;
+    const FeAttr *a;
+#define ATTR(name) (a = find_attr(attrs, n_attrs, (name)))
+    if (conv || pool) {
+        static const char *const pos[] = {"kernel_shape", "strides",
+                                          "dilations", "pads"};
+        for (int p = 0; p < 4; p++) {
+            if (!ATTR(pos[p])) continue;
+            for (int k = 0; k < a->n_ints; k++) {
+                if (a->ints[k] >= (p < 3 ? 1 : 0)) continue;
+                fprintf(stderr, "ONNX: %s '%s': %s holds %d; values must be "
+                        "at least %d\n", op_str, node_name, pos[p],
+                        a->ints[k], p < 3 ? 1 : 0);
+                return FE_ERR_SHAPE;
+            }
+        }
+        if (ATTR("kernel_shape") && a->n_ints > 2)
+            return attr_reject(op_str, node_name,
+                               "only 1-D and 2-D kernels are supported");
+    }
+    if (conv && ATTR("group") && a->has_i && a->int_val < 1)
+        return attr_reject(op_str, node_name, "group must be at least 1");
+    if (pool) {
+        if (ATTR("kernel_shape") && a->n_ints == 1)
+            return attr_reject(op_str, node_name,
+                               "1-D pooling is not supported");
+        if (ATTR("pads"))
+            for (int k = 0; k < a->n_ints; k++)
+                if (a->ints[k] != 0)
+                    return attr_reject(op_str, node_name,
+                                       "nonzero pads are not supported");
+        if (ATTR("dilations"))
+            for (int k = 0; k < a->n_ints; k++)
+                if (a->ints[k] != 1)
+                    return attr_reject(op_str, node_name,
+                                       "dilations other than 1 are not "
+                                       "supported");
+        if (ATTR("ceil_mode") && a->int_val != 0)
+            return attr_reject(op_str, node_name,
+                               "ceil_mode=1 is not supported");
+        if (ATTR("auto_pad") &&
+            !(a->has_s == 1 && (strcmp(a->str_val, "NOTSET") == 0 ||
+                                strcmp(a->str_val, "VALID") == 0)))
+            return attr_reject(op_str, node_name,
+                               "auto_pad other than NOTSET or VALID is not "
+                               "supported");
+    }
+    if (op == FE_OP_TRANSPOSE && ATTR("perm") &&
+        !(a->n_ints == 2 && a->ints[0] == 1 && a->ints[1] == 0))
+        return attr_reject(op_str, node_name, "only the 2-D transpose "
+                           "(perm=[1,0]) is supported");
+    if (op == FE_OP_BATCHNORM && ATTR("training_mode") && a->int_val != 0)
+        return attr_reject(op_str, node_name,
+                           "training_mode=1 is not supported");
+    if (op == FE_OP_SWISH && ATTR("alpha") && a->float_val != 1.0f)
+        return attr_reject(op_str, node_name,
+                           "alpha other than 1 is not supported");
+    if (op == FE_OP_FLATTEN && ATTR("axis") &&
+        (a->int_val > FERRITE_MAX_DIMS || a->int_val < -FERRITE_MAX_DIMS))
+        return attr_reject(op_str, node_name, "axis is out of range");
+#undef ATTR
+    return FE_OK;
+}
+
+/*
+ * Conv auto_pad. SAME_UPPER / SAME_LOWER pad so that the output length is
+ * ceil(input / stride). With stride 1 and an odd kernel that is (k - 1) / 2
+ * on both sides whatever the input, which the kernels can do; every other
+ * case needs a per-side pad computed from the input and is refused.
+ */
+static FeStatus apply_conv_auto_pad(FeNode *node, const char *op_str,
+                                    const char *node_name,
+                                    const FeAttr *attrs, int n_attrs) {
+    const FeAttr *a = find_attr(attrs, n_attrs, "auto_pad");
+    if (!a || (a->has_s == 1 && strcmp(a->str_val, "NOTSET") == 0))
+        return FE_OK;
+    const int two_d = node->op == FE_OP_CONV2D;
+    if (a->has_s == 1 && strcmp(a->str_val, "VALID") == 0) {
+        if (two_d) node->attrs.conv2d.pad_h = node->attrs.conv2d.pad_w = 0;
+        else       node->attrs.conv1d.pad = 0;
+        return FE_OK;
+    }
+    const FeAttr *k = find_attr(attrs, n_attrs, "kernel_shape");
+    const FeAttr *s = find_attr(attrs, n_attrs, "strides");
+    int ok = a->has_s == 1 && (strcmp(a->str_val, "SAME_UPPER") == 0 ||
+                               strcmp(a->str_val, "SAME_LOWER") == 0) &&
+             k && k->n_ints == (two_d ? 2 : 1);
+    for (int i = 0; ok && i < k->n_ints; i++) ok = k->ints[i] % 2 == 1;
+    for (int i = 0; ok && s && i < s->n_ints; i++) ok = s->ints[i] == 1;
+    if (!ok)
+        return attr_reject(op_str, node_name, "this auto_pad is not "
+                           "supported (SAME_* needs an explicit odd "
+                           "kernel_shape and stride 1)");
+    if (two_d) {
+        node->attrs.conv2d.pad_h = (k->ints[0] - 1) / 2;
+        node->attrs.conv2d.pad_w = (k->ints[1] - 1) / 2;
+    } else {
+        node->attrs.conv1d.pad = (k->ints[0] - 1) / 2;
+    }
+    return FE_OK;
+}
+
+/*
  * Capacity check, run on a copy of the reader before any slot is copied.
  * A node needs as many input (output) slots as its last non-empty input
  * (output) position + 1: trailing "" entries need no slot, since they are
@@ -1132,7 +1310,8 @@ static FeStatus check_node_capacity(const FePbReader *node_r) {
     return FE_ERR_SHAPE;
 }
 
-static FeStatus parse_node(FePbReader *r, FeGraph *g) {
+static FeStatus parse_node(FePbReader *r, FeGraph *g, FeOnnxCtx *ctx) {
+    char     domain   [FE_NAME_LEN] = {0};
     char     node_name[FE_NAME_LEN] = {0};
     char     op_str   [FE_NAME_LEN] = {0};
     int      inputs [FE_MAX_NODE_INPUTS];
@@ -1186,7 +1365,12 @@ static FeStatus parse_node(FePbReader *r, FeGraph *g) {
                 const unsigned char *attr_data;
                 size_t attr_len;
                 if (!fe_pb_bytes(r, &attr_data, &attr_len)) break;
-                if (n_attrs < FE_MAX_ATTRIBUTES) {
+                if (n_attrs >= FE_MAX_ATTRIBUTES) {
+                    fprintf(stderr, "ONNX: node '%s' has more than %d "
+                            "attributes\n", node_name, FE_MAX_ATTRIBUTES);
+                    return FE_ERR_SHAPE;
+                }
+                {
                     FePbReader ar;
                     fe_pb_init(&ar, attr_data, attr_len);
                     parse_attr(&ar, &attrs[n_attrs]);
@@ -1206,6 +1390,7 @@ static FeStatus parse_node(FePbReader *r, FeGraph *g) {
                 }
                 break;
             }
+            case 7: pb_string(r, domain, FE_NAME_LEN); break;
             default: fe_pb_skip(r, wtype); break;
         }
     }
@@ -1219,8 +1404,31 @@ static FeStatus parse_node(FePbReader *r, FeGraph *g) {
         return FE_ERR_SHAPE;
     }
 
-    /* ONNX "Conv" is N-D; pick 1D or 2D from kernel_shape's rank. */
-    if (op == FE_OP_CONV1D && kernel_dims >= 2) op = FE_OP_CONV2D;
+    /* The same op_type in another domain is another operator. Contrib
+     * operators (com.microsoft) that share a standard name, such as Gelu,
+     * share its meaning. */
+    if (domain[0] && strcmp(domain, "ai.onnx") != 0 &&
+        strcmp(domain, "com.microsoft") != 0) {
+        fprintf(stderr, "ONNX: unsupported op '%s' of domain '%s'\n",
+                op_str, domain);
+        return FE_ERR_SHAPE;
+    }
+
+    /* ONNX "Conv" is N-D; pick 1D or 2D from kernel_shape's rank. That
+     * attribute is optional: without it, strides, dilations or pads (two per
+     * axis) give the rank, and failing those the weight does, once loaded
+     * (resolve_convs). */
+    int conv_rank_open = 0;
+    if (op == FE_OP_CONV1D) {
+        const FeAttr *a;
+        if (!kernel_dims && ((a = find_attr(attrs, n_attrs, "strides")) ||
+                             (a = find_attr(attrs, n_attrs, "dilations"))))
+            kernel_dims = a->n_ints;
+        if (!kernel_dims && (a = find_attr(attrs, n_attrs, "pads")))
+            kernel_dims = a->n_ints / 2;
+        conv_rank_open = kernel_dims == 0;
+        if (kernel_dims >= 2) op = FE_OP_CONV2D;
+    }
 
     if (node_name[0] == '\0') snprintf(node_name, FE_NAME_LEN, "%s", op_str);
 
@@ -1244,6 +1452,10 @@ static FeStatus parse_node(FePbReader *r, FeGraph *g) {
             != FE_OK ||
         resolve_omitted_slots(op, op_str, node_name, 1, outputs, &n_out)
             != FE_OK)
+        return FE_ERR_SHAPE;
+
+    if (check_arity(op, op_str, node_name, n_in, n_out) != FE_OK ||
+        check_node_attrs(op, op_str, node_name, attrs, n_attrs) != FE_OK)
         return FE_ERR_SHAPE;
 
     /* ONNX Gelu (opset 20): approximate = "none" (the default, exact erf
@@ -1325,6 +1537,22 @@ static FeStatus parse_node(FePbReader *r, FeGraph *g) {
     for (int i = 0; i < n_attrs; i++)
         apply_attr(node, op, &attrs[i]);
 
+    if (op == FE_OP_CONV1D || op == FE_OP_CONV2D) {
+        if (apply_conv_auto_pad(node, op_str, node_name, attrs, n_attrs)
+                != FE_OK)
+            return FE_ERR_SHAPE;
+        const FeAttr *k = find_attr(attrs, n_attrs, "kernel_shape");
+        for (int d = 0; k && d < k->n_ints && d < 2; d++)
+            ctx->conv_kernel[idx][d] = k->ints[d];
+        ctx->conv_rank_open[idx] = (unsigned char)conv_rank_open;
+    }
+    if (op == FE_OP_SOFTMAX)
+        ctx->softmax_no_axis[idx] = !find_attr(attrs, n_attrs, "axis");
+    if (op == FE_OP_LAYERNORM) {
+        const FeAttr *ax = find_attr(attrs, n_attrs, "axis");
+        ctx->ln_axis[idx] = ax && ax->has_i ? ax->int_val : -1;
+    }
+
     /* Gemm attributes change the result, so none may be ignored. */
     if (op == FE_OP_LINEAR) {
         for (int i = 0; i < n_attrs; i++) {
@@ -1369,7 +1597,8 @@ static FeStatus parse_node(FePbReader *r, FeGraph *g) {
         "", "dilations other than 1", "asymmetric padding" };
     switch (op) {
         case FE_OP_CONV1D:
-            if (node->attrs.conv1d.bad || node->attrs.conv1d.groups > 1) {
+            if (node->attrs.conv1d.bad ||
+                (node->attrs.conv1d.groups > 1 && !conv_rank_open)) {
                 fprintf(stderr, "ONNX: Conv '%s': unsupported %s\n",
                         node_name, node->attrs.conv1d.bad
                             ? bad_why[node->attrs.conv1d.bad]
@@ -1670,7 +1899,7 @@ static FeStatus parse_graph(FePbReader *r, FeGraph *g,
                 if (!fe_pb_bytes(r, &sub_data, &sub_len)) return FE_ERR_SHAPE;
                 FePbReader sub;
                 fe_pb_init(&sub, sub_data, sub_len);
-                FeStatus s = parse_node(&sub, g);
+                FeStatus s = parse_node(&sub, g, ctx);
                 if (s != FE_OK) return s;
                 break;
             }
@@ -1713,16 +1942,49 @@ static FeStatus parse_graph(FePbReader *r, FeGraph *g,
 }
 
 /*
- * Flag Softmax nodes whose axis is provably not the last one.
- *
- * The engine always reduces over the last axis, so any other axis would
- * compute a different result. Run this only after shape inference: at parse
- * time an output's rank is usually still unknown, and an axis that merely
- * looks wrong against an unresolved rank is the common case for valid models
- * (axis=1 on a rank-2 output is the last axis, not an unsupported one).
- *
- * A rank that is still unknown here is left alone rather than guessed at.
+ * Settle each Conv's rank from its weight, and check a stated kernel_shape
+ * against it. A Conv that states no rank at all (no kernel_shape, strides,
+ * dilations or pads) has default attributes only, so it can still become a
+ * 2-D one here.
  */
+static FeStatus resolve_convs(FeGraph *g, const FeOnnxCtx *ctx) {
+    for (int i = 0; i < g->n_nodes; i++) {
+        FeNode *n = &g->nodes[i];
+        if (n->op != FE_OP_CONV1D && n->op != FE_OP_CONV2D &&
+            n->op != FE_OP_DWCONV2D) continue;
+        const FeTensorEntry *w = &g->tensors[n->inputs[1]];
+        if (!w->is_weight) continue;             /* computed: kernel checks */
+
+        if (ctx->conv_rank_open[i]) {
+            const int groups = n->attrs.conv1d.groups;
+            if (w->ndim == 4) {
+                memset(&n->attrs, 0, sizeof n->attrs);
+                n->op = groups > 1 ? FE_OP_DWCONV2D : FE_OP_CONV2D;
+                n->attrs.conv2d.stride_h = n->attrs.conv2d.stride_w = 1;
+                n->attrs.conv2d.groups   = groups;
+            } else if (groups > 1) {
+                return attr_reject("Conv", n->name,
+                                   "unsupported grouped 1-D convolution");
+            }
+        }
+        const int spatial = n->op == FE_OP_CONV1D ? 1 : 2;
+        int ok = w->ndim == spatial + 2;
+        for (int d = 0; ok && d < spatial; d++)
+            ok = ctx->conv_kernel[i][d] == 0 ||
+                 ctx->conv_kernel[i][d] == w->shape[2 + d];
+        if (!ok) {
+            char s[96];
+            fprintf(stderr, "ONNX: Conv '%s': weight '%s' of shape %s does "
+                    "not match a %d-D kernel%s\n", n->name, w->name,
+                    fmt_shape(s, sizeof s, w->ndim, w->shape), spatial,
+                    ctx->conv_kernel[i][0] ? " of the stated kernel_shape"
+                                           : "");
+            return FE_ERR_SHAPE;
+        }
+    }
+    return FE_OK;
+}
+
 /*
  * A grouped Conv was imported as depthwise; that is only right when there is
  * one group per channel -- weight [C, 1, KH, KW] with group == C. Any other
@@ -1744,21 +2006,88 @@ static FeStatus check_depthwise(const FeGraph *g) {
     return FE_OK;
 }
 
-static void check_softmax_axes(const FeGraph *g) {
+/* A node's input rank, or 0 while it is unknown. */
+static int input_rank(const FeGraph *g, const FeNode *n) {
+    const FeTensorEntry *in = &g->tensors[n->inputs[0]];
+    return shape_unknown(in) ? 0 : in->ndim;
+}
+
+/*
+ * Axis checks, run once shape inference has settled every rank it can: at
+ * parse time a rank is usually unknown, and an axis that merely looks wrong
+ * against an unresolved rank is the common case for valid models (axis=1 on
+ * a rank-2 tensor is the last axis, not an unsupported one).
+ *
+ * Softmax: the kernel always reduces over the last axis, so any other axis
+ * is refused. It used to be reported and then computed anyway. Before
+ * opset 13 the default axis is 1, and Softmax normalises over all axes from
+ * it on; that equals the last-axis form exactly when the axis is the last.
+ * A positive axis with a rank still unknown is left to the kernel, which
+ * refuses it if it turns out not to be the last.
+ *
+ * LayerNormalization: the kernel normalises over as many trailing axes as
+ * Scale has. An axis that asks for more (Scale broadcast) is refused.
+ *
+ * Transpose: the kernel is 2-D. Flatten: the axis must lie in [-r, r]; shape
+ * inference checks that only for an output with no declared shape.
+ */
+static FeStatus check_axes(FeGraph *g, const FeOnnxCtx *ctx) {
     for (int i = 0; i < g->n_nodes; i++) {
-        const FeNode *n = &g->nodes[i];
-        if (n->op != FE_OP_SOFTMAX) continue;
-        int axis = n->attrs.softmax.axis;
-        if (axis == -1 || n->n_outputs < 1) continue;
-        int rank = g->tensors[n->outputs[0]].ndim;
-        if (rank <= 0) continue;                 /* unresolved — never guess */
-        if (axis < 0) axis += rank;              /* normalise negative axes */
-        if (axis != rank - 1)
-            fprintf(stderr,
-                    "ONNX: unsupported Softmax axis=%d on a rank-%d output "
-                    "(only the last axis is supported)\n",
-                    n->attrs.softmax.axis, rank);
+        FeNode *n = &g->nodes[i];
+        const int rank = n->n_inputs > 0 ? input_rank(g, n) : 0;
+
+        if (n->op == FE_OP_SOFTMAX) {
+            int axis = n->attrs.softmax.axis;
+            if (ctx->softmax_no_axis[i] && ctx->opset > 0 && ctx->opset < 13)
+                axis = n->attrs.softmax.axis = 1;
+            const int last = axis == -1 || (rank > 0 && axis == rank - 1);
+            if (last || (rank == 0 && axis > 0)) {
+                /* 0 reads as "unset" in the graph; -1 says the same. */
+                if (axis == 0) n->attrs.softmax.axis = -1;
+                continue;
+            }
+            fprintf(stderr, "ONNX: Softmax '%s': unsupported axis=%d", n->name,
+                    axis);
+            if (rank > 0) fprintf(stderr, " on a rank-%d tensor", rank);
+            fprintf(stderr, " (only the last axis is supported)\n");
+            return FE_ERR_SHAPE;
+        }
+        if (n->op == FE_OP_LAYERNORM) {
+            const FeTensorEntry *sc = &g->tensors[n->inputs[1]];
+            const int axis = ctx->ln_axis[i];
+            const int dims = axis < 0 ? -axis : rank > 0 ? rank - axis : 0;
+            if (shape_unknown(sc)) continue;
+            if (axis >= 0 && rank == 0) {
+                fprintf(stderr, "ONNX: warning: LayerNormalization '%s': "
+                        "axis=%d cannot be checked (input rank unknown); "
+                        "normalising over the last %d axes\n", n->name, axis,
+                        sc->ndim);
+                continue;
+            }
+            if (dims != sc->ndim) {
+                fprintf(stderr, "ONNX: LayerNormalization '%s': axis=%d "
+                        "normalises %d axes but Scale has %d; broadcasting "
+                        "Scale is not supported\n", n->name, axis, dims,
+                        sc->ndim);
+                return FE_ERR_SHAPE;
+            }
+        }
+        if (n->op == FE_OP_FLATTEN && rank > 0) {
+            const int code = n->attrs.flatten.axis_code;  /* see graph.h */
+            if (code > rank + 1 || code < -rank) {
+                fprintf(stderr, "ONNX: Flatten '%s': axis=%d is out of range "
+                        "for a rank-%d tensor\n", n->name,
+                        code > 0 ? code - 1 : code, rank);
+                return FE_ERR_SHAPE;
+            }
+        }
+        if (n->op == FE_OP_TRANSPOSE && rank > 0 && rank != 2) {
+            fprintf(stderr, "ONNX: Transpose '%s': rank-%d input; only 2-D "
+                    "transposes are supported\n", n->name, rank);
+            return FE_ERR_SHAPE;
+        }
     }
+    return FE_OK;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2082,10 +2411,9 @@ static FeStatus canonicalize_gemm(FeGraph *g, FeArena *arena,
 /* ------------------------------------------------------------------ */
 
 /*
- * Every declared graph output must be something that holds data: a node
- * output, a graph input, or an initializer. Anything else would be handed
- * back to the caller without ever having been written (for example a
- * name the file declares as an output but no node lists).
+ * The declared graph output must be written by a node. Anything else (a name
+ * no node lists, a graph input, an initializer) is refused: the runtime
+ * returns the last node's output, so the caller would get another tensor.
  *
  * The runtime returns exactly one output tensor, so a model declaring
  * more than one graph output is refused: the others would be silently
@@ -2109,19 +2437,115 @@ static FeStatus check_graph_outputs(const FeGraph *g, const FeOnnxCtx *ctx) {
 
     for (int t = 0; t < g->n_tensors; t++) {
         if (!(ctx->io[t] & FE_IO_GRAPH_OUTPUT)) continue;
-        if ((ctx->io[t] & FE_IO_GRAPH_INPUT) || g->tensors[t].is_weight)
-            continue;
-        int produced = 0;
+        int produced = g->n_nodes == 0;      /* nothing can run anyway */
         for (int i = 0; i < g->n_nodes && !produced; i++)
             for (int o = 0; o < g->nodes[i].n_outputs; o++)
                 if (g->nodes[i].outputs[o] == t) { produced = 1; break; }
         if (!produced) {
             fprintf(stderr, "ONNX: graph output '%s' is not produced by any "
-                    "node, graph input or initializer\n",
-                    g->tensors[t].name);
+                    "node%s\n", g->tensors[t].name,
+                    g->tensors[t].is_weight ? " (it is an initializer)" :
+                    (ctx->io[t] & FE_IO_GRAPH_INPUT) ? " (it is a graph input)"
+                                                     : "");
             return FE_ERR_SHAPE;
         }
     }
+    return FE_OK;
+}
+
+/*
+ * Drop every node the declared graph output does not depend on.
+ *
+ * An ONNX-loaded graph has no OUTPUT node: the optimiser, the planner, the
+ * engine and the FEMD writer all take the last node in topological order as
+ * the graph output. A dead node could sort after the real one (an unused
+ * branch, or a node reading the output), and its result was then returned
+ * in place of the declared output. Once only ancestors of the output's
+ * producer remain, that producer is necessarily the last node.
+ *
+ * Tensors left unused are reclaimed by dead-code elimination. A file that
+ * declares no output keeps every node.
+ */
+static void prune_to_output(FeGraph *g, const FeOnnxCtx *ctx) {
+    unsigned char need[FE_MAX_TENSORS] = {0}, live[FE_MAX_NODES] = {0};
+    int declared = 0;
+    for (int t = 0; t < g->n_tensors; t++)
+        if (ctx->io[t] & FE_IO_GRAPH_OUTPUT) need[t] = 1, declared = 1;
+    if (!declared) return;
+
+    /* topo_order is valid here, so one backward sweep reaches everything. */
+    for (int i = g->n_nodes - 1; i >= 0; i--) {
+        const int n = g->topo_order[i];
+        const FeNode *node = &g->nodes[n];
+        for (int o = 0; o < node->n_outputs; o++)
+            if (need[node->outputs[o]]) live[n] = 1;
+        for (int k = 0; live[n] && k < node->n_inputs; k++)
+            need[node->inputs[k]] = 1;
+    }
+    int kept = 0;
+    for (int n = 0; n < g->n_nodes; n++) {
+        if (!live[n]) continue;
+        if (kept != n) g->nodes[kept] = g->nodes[n];
+        kept++;
+    }
+    if (kept == g->n_nodes) return;
+    memset(&g->nodes[kept], 0, (size_t)(g->n_nodes - kept) * sizeof(FeNode));
+    g->n_nodes    = kept;
+    g->topo_valid = 0;
+}
+
+/*
+ * The runtime binds one input tensor. A second one was left unbound, and
+ * every run then failed inside whichever kernel read it first, with no name
+ * given. Inputs that are initializers, or that nothing reads, do not count.
+ * With inputs declared, a tensor that is read but never defined is a typo in
+ * the file; a file that declares none is not judged.
+ */
+static FeStatus check_graph_inputs(const FeGraph *g, const FeOnnxCtx *ctx) {
+    unsigned char read[FE_MAX_TENSORS] = {0}, made[FE_MAX_TENSORS] = {0};
+    int declared = 0, first = -1;
+    for (int i = 0; i < g->n_nodes; i++) {
+        const FeNode *n = &g->nodes[i];
+        for (int k = 0; k < n->n_inputs; k++)  read[n->inputs[k]]  = 1;
+        for (int o = 0; o < n->n_outputs; o++) made[n->outputs[o]] = 1;
+    }
+    for (int t = 0; t < g->n_tensors; t++)
+        if ((ctx->io[t] & FE_IO_GRAPH_INPUT) && !g->tensors[t].is_weight)
+            declared = 1;
+    if (!declared) return FE_OK;
+    for (int t = 0; t < g->n_tensors; t++) {
+        if (!read[t] || made[t] || g->tensors[t].is_weight) continue;
+        if (!(ctx->io[t] & FE_IO_GRAPH_INPUT)) {
+            fprintf(stderr, "ONNX: tensor '%s' is read by a node but is not "
+                    "a graph input, an initializer or a node output\n",
+                    g->tensors[t].name);
+            return FE_ERR_SHAPE;
+        }
+        if (first >= 0) {
+            fprintf(stderr, "ONNX: model reads more than one graph input "
+                    "('%s', '%s'); Ferrite takes a single input\n",
+                    g->tensors[first].name, g->tensors[t].name);
+            return FE_ERR_SHAPE;
+        }
+        first = t;
+    }
+    return FE_OK;
+}
+
+/* OperatorSetIdProto (domain = 1, version = 2): record the default domain's
+ * version. Softmax's default axis depends on it. */
+static FeStatus parse_opset(FePbReader *r, FeOnnxCtx *ctx) {
+    char     domain[FE_NAME_LEN] = {0};
+    uint64_t version = 0;
+    while (!fe_pb_done(r)) {
+        int field, wtype;
+        if (!fe_pb_tag(r, &field, &wtype)) break;
+        if (field == 1 && wtype == 2)      pb_string(r, domain, sizeof domain);
+        else if (field == 2 && wtype == 0) version = fe_pb_varint(r);
+        else                               fe_pb_skip(r, wtype);
+    }
+    if (pb_check_reader(r, "OperatorSetIdProto") != FE_OK) return FE_ERR_SHAPE;
+    if (!domain[0] || strcmp(domain, "ai.onnx") == 0) ctx->opset = version;
     return FE_OK;
 }
 
@@ -2137,6 +2561,11 @@ FeStatus fe_onnx_load(FeGraph *graph, FeArena *weight_arena,
     fseek(f, 0, SEEK_END);
     long fsize = ftell(f);
     rewind(f);
+    if (fsize <= 0) {
+        fprintf(stderr, "ONNX: '%s' is empty or cannot be read\n", path);
+        fclose(f);
+        return FE_ERR_SHAPE;
+    }
 
     unsigned char *buf = malloc((size_t)fsize);
     if (!buf) { fclose(f); return FE_ERR_NOMEM; }
@@ -2154,6 +2583,7 @@ FeStatus fe_onnx_load(FeGraph *graph, FeArena *weight_arena,
     /*
      * ModelProto field numbers:
      *   7 = graph (GraphProto)
+     *   8 = opset_import (repeated OperatorSetIdProto)
      */
     FePbReader r;
     fe_pb_init(&r, buf, (size_t)fsize);
@@ -2178,6 +2608,14 @@ FeStatus fe_onnx_load(FeGraph *graph, FeArena *weight_arena,
             fe_pb_init(&sub, sub_data, sub_len);
             status = parse_graph(&sub, graph, weight_arena, ctx);
             if (status != FE_OK) break;
+        } else if (field == 8 && wtype == 2) {
+            const unsigned char *od;
+            size_t ol;
+            if (!fe_pb_bytes(&r, &od, &ol)) break;   /* reported below */
+            FePbReader sub;
+            fe_pb_init(&sub, od, ol);
+            status = parse_opset(&sub, ctx);
+            if (status != FE_OK) break;
         } else {
             fe_pb_skip(&r, wtype);
         }
@@ -2194,16 +2632,26 @@ FeStatus fe_onnx_load(FeGraph *graph, FeArena *weight_arena,
     if (status == FE_OK)
         status = fe_graph_validate(graph);
     if (status == FE_OK)
+        status = resolve_convs(graph, ctx);
+    if (status == FE_OK)
         status = check_depthwise(graph);
     /* Needs initializer data and every consumer, so it runs after the whole
      * graph is parsed, and before fe_optimize() reads the weights. */
     if (status == FE_OK)
         status = canonicalize_gemm(graph, weight_arena, ctx);
+    /* Ranks first, then the checks that need them, while node indices still
+     * match ctx; pruning renumbers the nodes. */
+    if (status == FE_OK)
+        status = fe_infer_shapes(graph);         /* names the node it refuses */
+    if (status == FE_OK)
+        status = check_axes(graph, ctx);
+    if (status == FE_OK) {
+        prune_to_output(graph, ctx);
+        status = check_graph_inputs(graph, ctx);
+    }
     free(ctx);
     if (status == FE_OK)
         status = fe_optimize(graph, weight_arena);
-    if (status == FE_OK)
-        check_softmax_axes(graph);
     /*
      * Report success through the logger, not stdout. A library that prints
      * unconditionally corrupts any caller whose stdout carries data (run_model

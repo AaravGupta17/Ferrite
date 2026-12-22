@@ -215,6 +215,14 @@ FeStatus fe_pow(const FeTensor *a, const FeTensor *b, FeTensor *out);
  */
 FeStatus fe_add_broadcast(const FeTensor *a, const FeTensor *b, FeTensor *out);
 
+/* out = a (op) b under the same broadcasting rule, output shape, dtype and
+ * aliasing contract as fe_add_broadcast. a is always the left operand
+ * (a - b, a / b, powf(a, b)). */
+FeStatus fe_sub_broadcast(const FeTensor *a, const FeTensor *b, FeTensor *out);
+FeStatus fe_mul_broadcast(const FeTensor *a, const FeTensor *b, FeTensor *out);
+FeStatus fe_div_broadcast(const FeTensor *a, const FeTensor *b, FeTensor *out);
+FeStatus fe_pow_broadcast(const FeTensor *a, const FeTensor *b, FeTensor *out);
+
 /*
  * out = a (op) s, elementwise (fe_neg: out = a * -1); a and out dense
  * float32 of one shape (row-major contiguous; a strided view is refused
