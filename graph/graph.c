@@ -12,6 +12,9 @@ int fe_graph_add_tensor(FeGraph *g, const char *name,
                          FeDtype dtype, int ndim, const int *shape,
                          int is_weight) {
     if (g->n_tensors >= FE_MAX_TENSORS) return -1;
+    /* shape[] holds FERRITE_MAX_DIMS extents; a larger rank was copied past
+     * its end, over the fields that follow. */
+    if (ndim < 0 || ndim > FERRITE_MAX_DIMS) return -1;
 
     FeTensorEntry *e = &g->tensors[g->n_tensors];
     strncpy(e->name, name, FE_NAME_LEN - 1);
@@ -21,7 +24,7 @@ int fe_graph_add_tensor(FeGraph *g, const char *name,
     e->tensor    = NULL;
     e->scales    = NULL;
     e->n_scales  = 0;
-e->act_scale = 0.0f;
+    e->act_scale = 0.0f;
     e->shadow    = NULL;
     if (ndim > 0) memcpy(e->shape, shape, ndim * sizeof(int));
 
@@ -32,8 +35,10 @@ int fe_graph_add_node(FeGraph *g, const char *name, FeOpType op,
                        const int *inputs,  int n_inputs,
                        const int *outputs, int n_outputs) {
     if (g->n_nodes >= FE_MAX_NODES) return -1;
-    assert(n_inputs  <= FE_MAX_NODE_INPUTS);
-    assert(n_outputs <= FE_MAX_NODE_OUTPUTS);
+    /* Not an assert: a Release build has none, and the copies below would
+     * then run past the node. */
+    if (n_inputs  < 0 || n_inputs  > FE_MAX_NODE_INPUTS ||
+        n_outputs < 0 || n_outputs > FE_MAX_NODE_OUTPUTS) return -1;
 
     FeNode *node = &g->nodes[g->n_nodes];
     strncpy(node->name, name, FE_NAME_LEN - 1);
@@ -41,7 +46,7 @@ int fe_graph_add_node(FeGraph *g, const char *name, FeOpType op,
     node->n_inputs  = n_inputs;
     node->n_outputs = n_outputs;
     if (n_inputs  > 0 && inputs)  memcpy(node->inputs,  inputs,  n_inputs  * sizeof(int));
-if (n_outputs > 0 && outputs) memcpy(node->outputs, outputs, n_outputs * sizeof(int));
+    if (n_outputs > 0 && outputs) memcpy(node->outputs, outputs, n_outputs * sizeof(int));
 
     g->topo_valid = 0;  /* invalidate any previous sort */
     return g->n_nodes++;
@@ -107,6 +112,18 @@ int fe_graph_find_output(const FeGraph *g) {
  */
 FeStatus fe_graph_topo_sort(FeGraph *g) {
     int in_degree[FE_MAX_NODES] = {0};
+
+    /* The arrays below are indexed by tensor, and fe_graph_add_tensor's -1
+     * is easily passed on into a node. */
+    for (int i = 0; i < g->n_nodes; i++) {
+        const FeNode *n = &g->nodes[i];
+        for (int k = 0; k < n->n_inputs; k++)
+            if (n->inputs[k] < 0 || n->inputs[k] >= g->n_tensors)
+                return FE_ERR_SHAPE;
+        for (int o = 0; o < n->n_outputs; o++)
+            if (n->outputs[o] < 0 || n->outputs[o] >= g->n_tensors)
+                return FE_ERR_SHAPE;
+    }
 
     /*
      * Build a map: tensor_index -> which node produces it.

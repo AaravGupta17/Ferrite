@@ -406,8 +406,11 @@ static void test_value_info_and_attrs(void) {
     const unsigned char *vis[] = {vi_x, vi_y, vi_w};
     const size_t vil[] = {lx, ly, lw};
 
-    const char *ins[]  = {"x", "w"};
-    const char *outs[] = {"y"};
+    /* LeakyRelu(x) -> h, MatMul(h, w) -> y: LeakyRelu takes one input. */
+    const char *ins[]  = {"x"};
+    const char *outs[] = {"h"};
+    const char *mins[] = {"h", "w"};
+    const char *mout[] = {"y"};
     const char *an[]   = {"alpha"};
     const int a_has_f[] = {1};
     const float af[]   = {0.02f};
@@ -416,14 +419,18 @@ static void test_value_info_and_attrs(void) {
     const int ai_ints[][4] = {{0}};
     const int ai_n[] = {0};
     unsigned char node[OUT_CAP];
-    size_t ln = build_node(ins, 2, outs, 1, "LeakyRelu",
+    size_t ln = build_node(ins, 1, outs, 1, "LeakyRelu",
                            an, a_has_f, af, a_has_i, ai,
                            ai_ints, ai_n, 1, node, sizeof(node));
+    unsigned char node2[OUT_CAP];
+    size_t ln2 = build_node(mins, 2, mout, 1, "MatMul", an, a_has_f, af,
+                            a_has_i, ai, ai_ints, ai_n, 0,
+                            node2, sizeof(node2));
 
-    const unsigned char *nb[] = {node};
-    const size_t nl[] = {ln};
+    const unsigned char *nb[] = {node, node2};
+    const size_t nl[] = {ln, ln2};
     unsigned char model[OUT_CAP];
-    size_t lm = build_model(nb, nl, 1, vis, vil, 3, model, sizeof(model));
+    size_t lm = build_model(nb, nl, 2, vis, vil, 3, model, sizeof(model));
 
     FILE *f = fopen("tests/value_info.onnx", "wb");
     assert(f);
@@ -435,7 +442,7 @@ static void test_value_info_and_attrs(void) {
     fe_arena_init(&weight_arena, weight_buf, WEIGHT_BUF_SIZE);
     assert(fe_onnx_load(&g, &weight_arena, "tests/value_info.onnx") == FE_OK);
 
-    assert(g.n_nodes == 1);
+    assert(g.n_nodes == 2);
     assert(g.topo_valid);
 
     /* Op mapped to LeakyReLU with alpha from the attribute. */
@@ -1190,10 +1197,9 @@ static void test_gemm_c_shapes(void) {
     m.inits[1] = (GInit){ "C", 3, {1, 1, 2}, GC, 0 };         /* rank 3 */
     gm_expect_reject("C rank 3", &m);
 
-    /* Scalar (0-D) C is refused with a message by the initializer parser
-     * (rank-0 tensors are not supported anywhere in Ferrite). */
+    /* A scalar (0-D) C is stored as [1], which broadcasts the same way. */
     m.inits[1] = (GInit){ "C", 0, {0}, c3, 0 };
-    gm_expect_reject("C scalar", &m);
+    gm_expect("C scalar", &m, GX, 2, 2, 2, want_3);
     printf("PASS test_gemm_c_shapes\n");
 }
 
@@ -2376,12 +2382,25 @@ static void test_graph_framing(void) {
     tl_expect("ModelProto unknown fields", &o, FE_OK);
 
     /* M-1, a node after an invalid wire type. Control: the same node
-     * without it loads as a second node. Before, the invalid tag ended the
-     * GraphProto silently and the load returned FE_OK with one node. */
+     * without it loads. It reads the declared output Y, so it is dead and
+     * pruned (its Z used to be returned in place of Y); the same splice
+     * with an unsupported op is refused, which shows the node was read.
+     * Before, the invalid tag ended the GraphProto silently and the load
+     * returned FE_OK with one node. */
     begin_tmp(); wr_len_delimited(1, nb, nl); gtl = tmp_drain(tail, sizeof tail);
     o = (TL){ .tp = tp, .tl = tl, .graph_tail = tail, .gtl = gtl };
     tl_expect("control: second node", &o, FE_OK);
-    assert(gm_graph.n_nodes == 2);
+    assert(gm_graph.n_nodes == 1);
+    {
+        static unsigned char bad[256];
+        GNode nope = relu;
+        nope.op = "Nope";
+        size_t bl = gm_node(&nope, bad, sizeof bad);
+        begin_tmp(); wr_len_delimited(1, bad, bl);
+        gtl = tmp_drain(tail, sizeof tail);
+        o = (TL){ .tp = tp, .tl = tl, .graph_tail = tail, .gtl = gtl };
+        tl_expect("control: second node is parsed", &o, FE_ERR_SHAPE);
+    }
     for (int wt = 3; wt <= 7; wt++) {
         if (wt == 5) continue;
         char label[64];

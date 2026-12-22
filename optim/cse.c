@@ -32,6 +32,7 @@ static int attrs_equal(FeOpType op, const FeNode *a, const FeNode *b) {
                                              sizeof(a->attrs.gemm)) == 0;
         case FE_OP_MULTIHEAD_ATTN:
             return a->attrs.multihead.num_heads == b->attrs.multihead.num_heads;
+        case FE_OP_FLATTEN:    return a->attrs.flatten.axis_code == b->attrs.flatten.axis_code;
         default:               return 1;   /* op carries no attributes */
     }
 }

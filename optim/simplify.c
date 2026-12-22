@@ -69,8 +69,10 @@ FeStatus fe_pass_simplify(FeGraph *g) {
                         }
                     if (changed) break;
                 }
-            } else { /* FLATTEN: identity when the input is already 2D */
+            } else { /* FLATTEN: identity when the input is already 2D and split at axis 1 */
+                const int ax = node->attrs.flatten.axis_code;
                 if (g->tensors[in0].ndim == 2 &&
+                    (ax == 0 || ax == 2 || ax == -1) &&   /* axis 1 or -1 */
                     count_consumers(g, out0) != 0) {
                     relink_consumers(g, out0, in0);
                     node->op = FE_OP_INPUT;

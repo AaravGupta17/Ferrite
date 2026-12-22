@@ -53,6 +53,7 @@ static FeStatus ex_matmul(FeRuntime *rt, FeNode *node) {
     FeTensorEntry *ae  = &g->tensors[node->inputs[0]];
     FeTensor       *C   = OUT(0);
     FeStatus s;
+    (void)ae;                            /* unused without quantization */
 
     if (we->tensor && we->tensor->dtype == DTYPE_INT8) {
 #ifndef FERRITE_NO_QUANT
@@ -119,6 +120,7 @@ static FeStatus ex_linear(FeRuntime *rt, FeNode *node) {
     FeTensorEntry *ae  = &g->tensors[node->inputs[0]];
     FeTensor       *C   = OUT(0);
     FeStatus s;
+    (void)ae;                            /* unused without quantization */
     if (we->tensor && we->tensor->dtype == DTYPE_INT8) {
 #ifndef FERRITE_NO_QUANT
         if (!we->scales) {
@@ -188,9 +190,29 @@ static FeStatus ex_relu(FeRuntime *rt, FeNode *node) {
 static FeStatus ex_softmax(FeRuntime *rt, FeNode *node) {
     FeGraph *g = rt->graph;
     EXEC_BEGIN();
+    /* fe_softmax reduces the last axis. The importer refuses any other axis
+     * it can judge; one whose rank was unknown at load is judged here. An
+     * axis <= 0 is "unset" (0: a zeroed union; -1: last). */
+    const int axis = node->attrs.softmax.axis;
+    if (axis > 0 && IN(0) && axis != IN(0)->ndim - 1) {
+        fe_log_error("Softmax '%s': axis %d is not the last of %d axes; only "
+                     "the last is supported", node->name, axis, IN(0)->ndim);
+        EXEC_END();
+        return FE_ERR_SHAPE;
+    }
     FeStatus s = fe_softmax(IN(0), OUT(0));
     EXEC_END();
     return s;
+}
+
+/* Both inputs bound, valid ranks and equal shapes. An unbound input or an
+ * invalid rank is "not the same": the broadcast kernel then refuses it. */
+static int same_shape(const FeTensor *a, const FeTensor *b) {
+    if (!a || !b || a->ndim != b->ndim || a->ndim < 0 ||
+        a->ndim > FERRITE_MAX_DIMS) return 0;
+    for (int d = 0; d < a->ndim; d++)
+        if (a->shape[d] != b->shape[d]) return 0;
+    return 1;
 }
 
 /* ONNX Add is both a bias add (a [C] vector broadcast over the last axis)
@@ -211,10 +233,7 @@ static FeStatus ex_add(FeRuntime *rt, FeNode *node) {
     /* An unbound input reached a->ndim before any NULL check, and a rank
      * outside [0, FERRITE_MAX_DIMS] indexed shape[] past its end. Either is
      * left to the kernel (fe_add / fe_bias_add), which refuses it. */
-    int same = a && b && a->ndim == b->ndim &&
-               a->ndim >= 0 && a->ndim <= FERRITE_MAX_DIMS;
-    for (int d = 0; same && d < a->ndim; d++)
-        same = a->shape[d] == b->shape[d];
+    const int same = same_shape(a, b);
     /* the existing last-axis bias: b is [C] with C = a's last extent */
     const int bias = !same && a && b && a->ndim >= 1 &&
                      a->ndim <= FERRITE_MAX_DIMS && b->ndim == 1 &&
@@ -274,7 +293,9 @@ static FeStatus ex_flatten(FeRuntime *rt, FeNode *node) {
 static FeStatus ex_sub(FeRuntime *rt, FeNode *node) {
     FeGraph *g = rt->graph;
     EXEC_BEGIN();
-    FeStatus s = fe_sub(IN(0), IN(1), OUT(0));
+    FeStatus s = same_shape(IN(0), IN(1))
+               ? fe_sub(IN(0), IN(1), OUT(0))
+               : fe_sub_broadcast(IN(0), IN(1), OUT(0));
     EXEC_END();
     return s;
 }
@@ -282,7 +303,9 @@ static FeStatus ex_sub(FeRuntime *rt, FeNode *node) {
 static FeStatus ex_mul(FeRuntime *rt, FeNode *node) {
     FeGraph *g = rt->graph;
     EXEC_BEGIN();
-    FeStatus s = fe_mul(IN(0), IN(1), OUT(0));
+    FeStatus s = same_shape(IN(0), IN(1))
+               ? fe_mul(IN(0), IN(1), OUT(0))
+               : fe_mul_broadcast(IN(0), IN(1), OUT(0));
     EXEC_END();
     return s;
 }
@@ -290,7 +313,9 @@ static FeStatus ex_mul(FeRuntime *rt, FeNode *node) {
 static FeStatus ex_div(FeRuntime *rt, FeNode *node) {
     FeGraph *g = rt->graph;
     EXEC_BEGIN();
-    FeStatus s = fe_div(IN(0), IN(1), OUT(0));
+    FeStatus s = same_shape(IN(0), IN(1))
+               ? fe_div(IN(0), IN(1), OUT(0))
+               : fe_div_broadcast(IN(0), IN(1), OUT(0));
     EXEC_END();
     return s;
 }
@@ -322,7 +347,9 @@ static FeStatus ex_log(FeRuntime *rt, FeNode *node) {
 static FeStatus ex_pow(FeRuntime *rt, FeNode *node) {
     FeGraph *g = rt->graph;
     EXEC_BEGIN();
-    FeStatus s = fe_pow(IN(0), IN(1), OUT(0));
+    FeStatus s = same_shape(IN(0), IN(1))
+               ? fe_pow(IN(0), IN(1), OUT(0))
+               : fe_pow_broadcast(IN(0), IN(1), OUT(0));
     EXEC_END();
     return s;
 }

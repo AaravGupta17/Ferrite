@@ -26,6 +26,9 @@ typedef struct {
  *
  * out must be DTYPE_INT8 with same shape as in.
  * params is filled with the scale factor for dequantization.
+ *
+ * Every fe_quantize* function refuses input that holds a NaN or an infinity
+ * with FE_ERR_BOUNDS: an integer type cannot represent either.
  */
 FeStatus fe_quantize(const FeTensor *in, FeTensor *out,
                       FeQuantParams *params);

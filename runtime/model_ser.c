@@ -779,6 +779,13 @@ static FeStatus femd_serialize(FeWr *f, long base, const FeGraph *g,
         if (n->n_inputs < 0 || n->n_inputs > FE_MAX_NODE_INPUTS ||
             n->n_outputs < 0 || n->n_outputs > FE_MAX_NODE_OUTPUTS)
             return FE_ERR_SHAPE;
+        /* The format has no Softmax axis (the kernel takes the last one), so
+         * another axis cannot be written: it would be lost, not honoured.
+         * <= 0 is "unset", as in ex_softmax. */
+        if (n->op == FE_OP_SOFTMAX && n->n_inputs > 0 &&
+            n->attrs.softmax.axis > 0 &&
+            n->attrs.softmax.axis != g->tensors[n->inputs[0]].ndim - 1)
+            return FE_ERR_SHAPE;
         s = write_u8(f, (uint8_t)n->op);
         if (s != FE_OK) break;
         s = write_u8(f, (uint8_t)n->n_inputs);
