@@ -54,7 +54,8 @@ FeStatus fe_relu(const FeTensor *in, FeTensor *out) {
     }
 
     for (int i = 0; i < n; i++) {
-        dst[i] = src[i] > 0.0f ? src[i] : 0.0f;
+        /* NaN stays NaN; + 0.0f turns -0 into +0 */
+        dst[i] = (src[i] < 0.0f ? 0.0f : src[i]) + 0.0f;
     }
     return FE_OK;
 }
