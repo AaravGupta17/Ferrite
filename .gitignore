@@ -63,6 +63,10 @@ dkms.conf
 # Local staging scratch (holds the generated guide PDF)
 /temps/
 
+# Golden models written by tools/golden_gen.py that are not committed
+/tools/golden_models/gemm_*.onnx
+/tools/golden_models/torch_linear_*.onnx*
+
 # Python bytecode (check_perf.py)
 __pycache__/
 *.pyc

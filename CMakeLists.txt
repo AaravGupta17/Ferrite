@@ -48,7 +48,15 @@ option(FERRITE_ENABLE_COMPILER  "Host: stage-14 linear IR"        ON)
 option(FERRITE_ENABLE_PARALLEL  "Host: thread pool + DAG"         ON)
 option(FERRITE_ENABLE_QUANT     "Quantization kernels + engine"   ON)
 option(FERRITE_ENABLE_PROFILER  "Timing profiler (POSIX clock)"   ON)
-option(FERRITE_ENABLE_AVX2      "x86 AVX2 SIMD backend"           ON)
+# AVX2 defaults ON only where it exists, so a plain configure works on ARM
+# hosts (Apple silicon, aarch64 Linux). Asking for it there is still an error.
+string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" FERRITE_PROC_LOWER)
+if(FERRITE_PROC_LOWER MATCHES "x86_64|amd64|i[3-6]86|^x86$")
+    set(FERRITE_AVX2_DEFAULT ON)
+else()
+    set(FERRITE_AVX2_DEFAULT OFF)
+endif()
+option(FERRITE_ENABLE_AVX2      "x86 AVX2 SIMD backend"           ${FERRITE_AVX2_DEFAULT})
 option(FERRITE_ENABLE_NEON      "ARM NEON SIMD backend"           OFF)
 option(FERRITE_ENABLE_FLOAT64   "Double-precision tensor support" ON)
 
@@ -65,7 +73,6 @@ endif()
 # x86 check (Section 3): the only SIMD backend today is AVX2. Requesting it on
 # a non-x86 target is a configuration error, not a silent scalar downgrade.
 if(FERRITE_ENABLE_AVX2)
-    string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" FERRITE_PROC_LOWER)
     if(FERRITE_PROC_LOWER MATCHES "aarch64|arm|riscv|mips|ppc")
         message(FATAL_ERROR
             "FERRITE_ENABLE_AVX2=ON on ${CMAKE_SYSTEM_PROCESSOR}, but AVX2 is "
@@ -153,6 +160,39 @@ endfunction()
 if(UNIX)
     link_libraries(m)
 endif()
+
+# Sets ${out} to the first thing `target` needs that this configuration turned
+# off, or to "" when it can be built. Turning a subsystem off (FERRITE_ENABLE_*)
+# removes its library; an executable linking it would then fail at link time
+# and take the whole default build with it. The host engine (ferrite_runtime)
+# additionally needs shape inference, which lives in ferrite_optim.
+function(ferrite_missing_dep target out)
+    set(${out} "" PARENT_SCOPE)
+    get_target_property(libs ${target} LINK_LIBRARIES)
+    foreach(lib ${libs})
+        if(lib MATCHES "^ferrite_" AND NOT TARGET ${lib})
+            set(${out} ${lib} PARENT_SCOPE)
+            return()
+        endif()
+        if(lib STREQUAL "ferrite_runtime" AND NOT TARGET ferrite_optim)
+            set(${out} ferrite_optim PARENT_SCOPE)
+            return()
+        endif()
+    endforeach()
+endfunction()
+
+# Leaves `target` out of the default build when a dependency is off, says so,
+# and sets ${out} to TRUE when the caller should not register it as a test.
+function(ferrite_skip_if_unavailable target out)
+    ferrite_missing_dep(${target} missing)
+    if(missing)
+        set_target_properties(${target} PROPERTIES EXCLUDE_FROM_ALL TRUE)
+        message(STATUS "${target} skipped: ${missing} is disabled")
+        set(${out} TRUE PARENT_SCOPE)
+    else()
+        set(${out} FALSE PARENT_SCOPE)
+    endif()
+endfunction()
 
 # --- Configurable capacity ceilings (Section 2.4) ---
 #
@@ -382,6 +422,12 @@ add_executable(test_new8_flatten_overflow tests/test_new8_flatten_overflow.c)
 add_executable(test_broadcast_add tests/test_broadcast_add.c)
 add_executable(test_v1_output_lifetime tests/test_v1_output_lifetime.c)
 add_executable(test_femd_writer_contract tests/test_femd_writer_contract.c)
+add_executable(test_silent_wrong tests/test_silent_wrong.c)
+
+# FEMD loader and executor fuzzing: corpus replay with deterministic
+# mutations for every toolchain; the libFuzzer build is below.
+add_executable(fuzz_femd_runner fuzz/fuzz_femd.c)
+target_link_libraries(fuzz_femd_runner ferrite_core ferrite_graph ferrite_ops ferrite_simd ferrite_planner ferrite_runtime)
 
 # Continuous-fuzzing seam (Section 1.3): the libFuzzer entry point
 # (fuzz/fuzz_onnx.c) plus a standalone corpus-replay driver (fuzz_main.c)
@@ -412,6 +458,13 @@ if(FERRITE_ENABLE_IMPORTER)
                 -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -g)
             target_link_options(fuzz_onnx_fuzzer PRIVATE
                 -fsanitize=fuzzer,address,undefined)
+            add_executable(fuzz_femd_fuzzer EXCLUDE_FROM_ALL fuzz/fuzz_femd.c)
+            target_link_libraries(fuzz_femd_fuzzer ferrite_core ferrite_graph ferrite_ops ferrite_simd ferrite_planner ferrite_runtime)
+            target_compile_definitions(fuzz_femd_fuzzer PRIVATE FERRITE_LIBFUZZER)
+            target_compile_options(fuzz_femd_fuzzer PRIVATE
+                -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer -g)
+            target_link_options(fuzz_femd_fuzzer PRIVATE
+                -fsanitize=fuzzer,address,undefined)
         else()
             message(FATAL_ERROR "FERRITE_FUZZ=ON but the libFuzzer runtime is unavailable")
         endif()
@@ -440,7 +493,7 @@ target_link_libraries(test_tensor_ser  ferrite_core)
 target_link_libraries(test_opt         ferrite_core ferrite_graph ferrite_optim ferrite_runtime)
 target_link_libraries(test_parallel    ferrite_core ferrite_graph ferrite_ops ferrite_parallel)
 target_link_libraries(test_compiler    ferrite_core ferrite_graph ferrite_ops ferrite_compiler ferrite_runtime)
-target_link_libraries(test_artifact    ferrite_runtime ferrite_device ferrite_importer)
+target_link_libraries(test_artifact    ferrite_runtime ferrite_device ferrite_importer ferrite_quant)
 target_link_libraries(test_error_contract ferrite_runtime ferrite_importer)
 target_link_libraries(test_n3b_contracts ferrite_runtime)
 target_link_libraries(test_r1_tensor_copy ferrite_core ferrite_graph ferrite_optim ferrite_runtime)
@@ -450,7 +503,7 @@ target_link_libraries(test_relu_views ferrite_runtime)
 target_link_libraries(test_femd_node_outputs ferrite_core ferrite_runtime)
 target_link_libraries(test_femd_structure ferrite_core ferrite_runtime)
 target_link_libraries(test_femd_plan_lifetimes ferrite_core ferrite_runtime)
-target_link_libraries(test_fp16_shadow ferrite_core ferrite_runtime ferrite_simd)
+target_link_libraries(test_fp16_shadow ferrite_core ferrite_runtime ferrite_simd ferrite_quant)
 # acousticferrite firmware's artifact-sized weight arena (weight_arena.h).
 target_link_libraries(test_weight_arena ferrite_runtime ferrite_device
                       ferrite_importer ferrite_quant)
@@ -465,10 +518,22 @@ target_link_libraries(test_new8_flatten_overflow ferrite_core ferrite_graph ferr
 target_link_libraries(test_broadcast_add ferrite_core ferrite_graph ferrite_ops ferrite_optim ferrite_planner ferrite_runtime)
 target_link_libraries(test_v1_output_lifetime ferrite_core ferrite_graph ferrite_ops ferrite_simd ferrite_planner ferrite_runtime)
 target_link_libraries(test_femd_writer_contract ferrite_core ferrite_graph ferrite_ops ferrite_simd ferrite_planner ferrite_runtime)
+target_link_libraries(test_silent_wrong ferrite_runtime ferrite_importer ferrite_optim ferrite_planner ferrite_ops ferrite_simd ferrite_quant)
+ferrite_exe(fuzz_femd_runner)
+set(FERRITE_FEMD_SEEDS fuzz/corpus_femd/seed_mlp.femd
+    fuzz/corpus_femd/seed_convbn.femd fuzz/corpus_femd/seed_normmlp.femd
+    fuzz/corpus_femd/seed_mlp_v2.femd)
+if(FERRITE_ENABLE_QUANT)            # its INT8 kernels cannot run without it
+    list(APPEND FERRITE_FEMD_SEEDS fuzz/corpus_femd/seed_mlp_q8.femd)
+endif()
+add_test(NAME fuzz_femd_runner COMMAND fuzz_femd_runner --run ${FERRITE_FEMD_SEEDS}
+    WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 if(FERRITE_ENABLE_IMPORTER)
     ferrite_exe(fuzz_runner)
     add_test(NAME fuzz_runner COMMAND fuzz_runner
         fuzz/corpus/seed_tiny_mlp.onnx tests/tiny_mlp.onnx
+        fuzz/corpus/seed_dim_overflow.onnx fuzz/corpus/seed_excess_dims.onnx
+        fuzz/corpus/seed_trunc_raw_data.onnx
         WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()
 
@@ -482,7 +547,18 @@ foreach(t test_tensor test_allocator test_ops test_ops3 test_graph test_engine
         test_new2_fold test_new4_overlap test_new5_explicit_input
         test_new6_flatten_dtype test_new5b_writer_guard test_r1b_slice_views
         test_new7_scalar_overlap test_new8_flatten_overflow test_broadcast_add
-        test_v1_output_lifetime test_femd_writer_contract test_weight_arena)
+        test_v1_output_lifetime test_femd_writer_contract test_weight_arena test_silent_wrong)
+    ferrite_skip_if_unavailable(${t} skip)
+    # These two check FLOAT64 tensors end to end.
+    if(NOT FERRITE_ENABLE_FLOAT64 AND
+       t MATCHES "^(test_new6_flatten_dtype|test_new8_flatten_overflow)$")
+        set_target_properties(${t} PROPERTIES EXCLUDE_FROM_ALL TRUE)
+        message(STATUS "${t} skipped: FERRITE_ENABLE_FLOAT64 is OFF")
+        set(skip TRUE)
+    endif()
+    if(skip)
+        continue()
+    endif()
     ferrite_exe(${t})
     target_compile_options(${t} PRIVATE -UNDEBUG)
     # Run from the source root: tests reference fixtures by relative
@@ -511,12 +587,13 @@ endif()
 # A host tool; the device never sees ONNX or the optimizer.
 add_executable(ferrite_compile tools/ferrite_compile.c)
 target_link_libraries(ferrite_compile PRIVATE
-    ferrite_device ferrite_importer ferrite_planner ferrite_optim)
+    ferrite_device ferrite_importer ferrite_planner ferrite_optim ferrite_quant)
 ferrite_exe(ferrite_compile)
+ferrite_skip_if_unavailable(ferrite_compile FERRITE_NO_COMPILE_TOOL)
 
 # NEW-8B: ferrite_compile --in-shape (tools/in_shape.h): unit groups plus the
 # real ferrite_compile, whose path and an output directory are passed in.
-if(FERRITE_ENABLE_IMPORTER)
+if(NOT FERRITE_NO_COMPILE_TOOL)
     add_executable(test_new8b_in_shape tests/test_new8b_in_shape.c)
     target_link_libraries(test_new8b_in_shape ferrite_core ferrite_graph
         ferrite_optim ferrite_importer ferrite_runtime)
@@ -536,11 +613,17 @@ target_link_libraries(test_a2_plan_size ferrite_core ferrite_graph
     ferrite_planner ferrite_runtime)
 ferrite_exe(test_a2_plan_size)
 target_compile_options(test_a2_plan_size PRIVATE -UNDEBUG)
-add_dependencies(test_a2_plan_size ferrite_compile)
-add_test(NAME test_a2_plan_size
-         COMMAND test_a2_plan_size all $<TARGET_FILE:ferrite_compile>
-                 ${CMAKE_CURRENT_BINARY_DIR}
-         WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+if(FERRITE_NO_COMPILE_TOOL OR NOT FERRITE_ENABLE_FLOAT64)
+    # Drives the real ferrite_compile and sizes FLOAT64 tensors.
+    set_target_properties(test_a2_plan_size PROPERTIES EXCLUDE_FROM_ALL TRUE)
+    message(STATUS "test_a2_plan_size skipped: needs ferrite_compile and FLOAT64")
+else()
+    add_dependencies(test_a2_plan_size ferrite_compile)
+    add_test(NAME test_a2_plan_size
+             COMMAND test_a2_plan_size all $<TARGET_FILE:ferrite_compile>
+                     ${CMAKE_CURRENT_BINARY_DIR}
+             WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+endif()
 
 add_executable(bench_matmul EXCLUDE_FROM_ALL tools/bench_matmul.c)
 target_link_libraries(bench_matmul PRIVATE ferrite_core ferrite_ops ferrite_simd)
