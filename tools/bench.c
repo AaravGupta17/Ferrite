@@ -2,7 +2,10 @@
 #include "matmul_avx2.h"
 #include <stdio.h>
 #include <time.h>
+#if defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
+#define FE_BENCH_CPUID 1
+#endif
 
 double fe_bench_ms(void) {
     struct timespec ts;
@@ -23,10 +26,11 @@ double fe_bench_gflops(double ms, double n_flops) {
 
 /*
  * CPU brand string via CPUID leaf 0x80000002..0x80000004 (GCC/Clang only).
- * Falls back to "(unknown)" otherwise.
+ * Prints "unknown" on CPUs without that leaf and on non-x86 targets.
  */
 void fe_bench_header(const char *name) {
-    char brand[49] = {0};
+    char brand[49] = "unknown";
+#ifdef FE_BENCH_CPUID
     unsigned int regs[4];
     if (__get_cpuid(0x80000000, &regs[0], &regs[1], &regs[2], &regs[3]) &&
         regs[0] >= 0x80000004) {
@@ -37,14 +41,18 @@ void fe_bench_header(const char *name) {
                 for (int b = 0; b < 4; b++)
                     brand[offset++] = (char)(regs[r] >> (8 * b));
         }
-        for (int i = 48; i >= 0 && brand[i] == ' '; i--) brand[i] = '\0';
-    } else {
-        snprintf(brand, sizeof(brand), "unknown");
+        for (int i = 47; i >= 0 && (brand[i] == ' ' || !brand[i]); i--)
+            brand[i] = '\0';
     }
+#endif
 
     printf("=== %s ===\n", name);
     printf("CPU:   %s\n", brand);
+#ifndef FERRITE_NO_AVX2
     printf("AVX2:  %s\n", fe_cpu_has_avx2() ? "yes" : "no");
+#else
+    printf("AVX2:  compiled out\n");
+#endif
 #ifdef __AVX2__
     printf("Build: compiled with -mavx2 (SIMD-kernel translations enabled)\n");
 #else

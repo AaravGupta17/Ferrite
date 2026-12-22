@@ -20,7 +20,7 @@ Models (see golden_compare.py for the reference/assertion harness):
   gemm_c_broadcast.onnx  C [1,N], and C [1] with beta=0.5
   gemm_shared.onnx       one W and C read by transB=1 and transB=0 Gemms
   torch_linear_*.onnx    real nn.Linear exports, with and without bias
-                         (only when torch is installed)
+                         (only when torch and onnxscript are installed)
 
 Run: python3 tools/golden_gen.py            (regenerates the zoo in place)
 """
@@ -297,16 +297,19 @@ def gemm_shared():
 
 
 # Models exported from real PyTorch nn.Linear layers. Optional: written only
-# when torch is installed (CI's golden job installs onnx/onnxruntime only),
+# when torch and onnxscript are installed (CI's golden job installs onnx/onnxruntime only),
 # and golden_compare.py skips them when absent.
 TORCH_MODELS = ("torch_linear_bias.onnx", "torch_linear_nobias.onnx")
 
 
 def torch_linear():
+    # The default torch exporter needs onnxscript too; without this check a
+    # machine with torch alone died with a traceback instead of skipping.
     try:
         import torch
-    except ImportError:
-        print("torch not installed: skipping", ", ".join(TORCH_MODELS))
+        import onnxscript  # noqa: F401
+    except ImportError as e:
+        print(f"{e.name} not installed: skipping", ", ".join(TORCH_MODELS))
         return
     torch.manual_seed(20260919)
     for name, bias in zip(TORCH_MODELS, (True, False)):
