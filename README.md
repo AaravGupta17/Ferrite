@@ -232,7 +232,7 @@ An `.onnx` file goes in; a flat array of kernel calls comes out.
 | `parallel/`, `compiler/` | a thread pool with row-parallel GEMM, and a linear IR (both tested, both opt-in) |
 | `tools/` | demos, benchmarks, `ferrite_compile` and the ONNX Runtime comparison scripts |
 | `tests/` | the CTest suite and its test models |
-| `fuzz/` | the libFuzzer harness and seed corpus for the ONNX parser |
+| `fuzz/` | libFuzzer harnesses and seed corpora for the ONNX parser and the FEMD loader |
 | `idf/` | the ESP-IDF component and a demo project |
 | `acousticferrite/` | the ESP32-S3 validation model, firmware and checkers |
 | `docs/` | guides, format specification, benchmarks and validation evidence |
@@ -276,7 +276,7 @@ CI runs on every push to `main` and on every pull request. Its jobs:
 - a ThreadSanitizer job for concurrent planning;
 - a Windows/MinGW job;
 - a Release `-Werror` job;
-- a libFuzzer run on the ONNX parser;
+- libFuzzer runs on the ONNX parser and on the FEMD loader;
 - a coverage floor: 70% of lines in `core/`, `graph/` and `ops/`;
 - the ONNX Runtime comparison above;
 - a perf check, which compares against a committed baseline only on runner CPUs
@@ -390,7 +390,11 @@ or input distributions, and no independent reproduction has been reported.
 
 - **ONNX Runtime is faster:** 1.8–2.2× in the authors' runs on one laptop. Ferrite trades speed for simplicity and zero dependencies.
 - **Operator coverage** is the 20+ mapped ONNX operators. Any other operator fails
-  at load with `FE_ERR_SHAPE`.
+  at load with `FE_ERR_SHAPE`. So do forms of a mapped operator that no kernel
+  implements: pool padding, `ceil_mode` and dilations, 1-D pooling, dilated or
+  grouped (non-depthwise) convolution, batched MatMul, N-D Transpose, and Softmax
+  over an axis other than the last.
+- **One input, one output** per model.
 - **SIMD is AVX2 only.** There is no NEON and no AVX-512.
 - **Fixed capacities:** 512 nodes, 1024 tensors and 8 dimensions by default.
   - Raise them with `-DFE_MAX_NODES=`, `-DFE_MAX_TENSORS=` and `-DFERRITE_MAX_DIMS=`.
@@ -400,7 +404,7 @@ or input distributions, and no independent reproduction has been reported.
 - **No install target or packaged headers.** Build against the source tree (see
   [Using Ferrite from C](#using-ferrite-from-c)).
 - **Untrusted FEMD artifacts are not supported.** The FEMD loader validates
-  structure but has no fuzzer yet ([`SECURITY.md`](SECURITY.md)).
+  structure and is fuzzed, but does not validate node attributes ([`SECURITY.md`](SECURITY.md)).
 - **Hardware validation is narrow.**
   - The ESP32-S3 validation covers one board and one model.
   - In CI, ESP32 is a compile check only.

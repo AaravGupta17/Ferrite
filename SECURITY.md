@@ -21,7 +21,7 @@ We aim to acknowledge within 7 days. There is no bug bounty.
 | Input | Status |
 |---|---|
 | **ONNX files** given to `ferrite_compile` / the importer | Parsed defensively and fuzzed (libFuzzer harness `fuzz/fuzz_onnx.c`, run in CI). Memory-safety bugs here are in scope. |
-| **FEMD artifacts** given to `fe_model_load` / `fe_model_load_mem` | The loader validates structure, extents, plan bounds and lifetimes (see `docs/FEMD_FORMAT.md`). It does **not** validate node attributes or operator dtype/shape signatures, and **there is no FEMD fuzzer yet**. Loading an FEMD from an untrusted source is **not currently a supported use**. Reports are still welcome. |
+| **FEMD artifacts** given to `fe_model_load` / `fe_model_load_mem` | The loader validates structure, extents, plan bounds and lifetimes (see `docs/FEMD_FORMAT.md`). It does **not** validate node attributes or operator dtype/shape signatures, although the loader and executor are fuzzed (`fuzz/fuzz_femd.c`, run in CI). Loading an FEMD from an untrusted source is **not currently a supported use**. Reports are still welcome. |
 | Tensors passed to `fe_model_run` | Checked against the artifact's input shape, dtype, density and alignment (`runtime/model_ser.h`). In scope. |
 | Firmware images, ESP-IDF, toolchains, Python export dependencies | Out of scope. Report upstream. |
 
@@ -29,5 +29,5 @@ In the reference firmware, the model is compiled into flash at build time, so th
 
 ## Known limitations relevant to security
 
-* No FEMD fuzzer (see above).
+* The FEMD loader does not validate node attributes (see above).
 * Heap fragmentation after load-time weight-arena sizing on ESP32-S3 (internal measurement; see `docs/esp32s3/REPRODUCE.md`). This is a resource issue, not a memory-safety issue.

@@ -15,7 +15,7 @@ dependencies *is* the project. Python packages used by developer tooling
 ```sh
 cmake -S . -B build -G Ninja                  # GCC or Clang; MSVC is rejected
 cmake --build build
-ctest --test-dir build --output-on-failure    # all must pass (45 entries on Windows/MinGW, 44 on Linux x86-64)
+ctest --test-dir build --output-on-failure    # all must pass (47 entries on Windows/MinGW, 46 on Linux x86-64)
 ```
 
 Sanitizers are on by default and probed for availability. If your toolchain lacks

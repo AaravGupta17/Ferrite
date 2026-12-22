@@ -244,7 +244,7 @@ for (int i = 0; i < M; i++)
 
 ### `ops/activations.c` — relu, softmax, bias_add
 
-- **`fe_relu`** — elementwise `max(0, x)`. Supports in-place.
+- **`fe_relu`** — elementwise `max(0, x)`; NaN stays NaN. Supports in-place.
 - **`fe_softmax`** — numerically stable along the **last axis**:
   1. Find `max_val` per row to prevent `exp()` overflow.
   2. Compute `exp(x - max_val)` and accumulate the sum.
@@ -420,7 +420,9 @@ typedef struct {
 - Top level: find `field 7` (graph); skip everything else.
 - `parse_graph`: `field 1` = node (repeated NodeProto), `field 5` = initializer (repeated TensorProto), `field 11` = input ValueInfo (shape data feeds static `FeTensorEntry`s via fields 11/12/13; remaining unknowns are filled by the shape-inference pass).
 - `parse_node`: reads input names (`field 1`), output names (`field 2`), node name (`field 3`), and `op_type` (`field 4`). Maps the op string to an `FeOpType` via `op_type_from_string`. `Gemm` maps to `FE_OP_LINEAR` with a warning when non-default `transA`/`transB`/`alpha`/`beta` would change the result; **unsupported ops fail loudly** rather than being skipped.
-- `check_softmax_axes`: runs after `fe_optimize`, once shape inference has settled every rank, and warns for any `Softmax` whose axis is provably not the last one (the engine always reduces over the last axis). Attribute parsing only *records* the axis. Judging it during parsing read a rank that was not yet inferred, so `tiny_mlp.onnx` — axis=1 on a rank-2 output, i.e. the last axis — was reported as unsupported on every load. An unresolved rank is left alone rather than guessed at.
+- `check_node_attrs` / `check_arity`: refuse, by node name, attributes that would change the result but that no kernel implements (pool `pads`, `ceil_mode`, `dilations`, `auto_pad=SAME_*`; a `Transpose` other than the 2-D swap; `BatchNormalization` `training_mode=1`), wrong input counts, and operators of a foreign domain. A value equal to the operator's default is accepted.
+- `check_axes`: runs after shape inference, once ranks are known, and before `fe_optimize`. It refuses a `Softmax` axis that is not the last one (before opset 13 the default axis is 1), a `LayerNormalization` axis that does not match Scale's rank, an out-of-range `Flatten` axis, and a `Transpose` of rank other than 2. A positive Softmax axis on a tensor of unknown rank is left to `ex_softmax`, which refuses it at run time.
+- `prune_to_output`: drops nodes the declared graph output does not depend on. The runtime returns the last node's output, so a dead node sorting last was once returned in its place. An output that is itself a graph input or an initializer is refused, and so is a model that reads more than one graph input.
 - `parse_initializer`: reads dims (`field 1`, packed or not), data_type (`field 2`), name (`field 8`) and the payload: `raw_data` (`field 9`, little-endian float32) or `float_data` (`field 4`). Only data_type FLOAT (1) is loaded; any other type (INT32, INT64, FLOAT16, BFLOAT16, DOUBLE, UNDEFINED, unknown ids …) is refused by name and type instead of having its bytes read as float32. The payload must be exactly one of the two float fields with exactly one value per element; typed fields of other types, external or segmented storage, duplicate names and out-of-range dims are refused. All checks run before the tensor is registered, so a refused initializer leaves no weight entry behind; then the data is copied into the weight arena.
 
 `find_or_add_tensor` deduplicates tensors by name, so one graph entry serves every node referencing the same tensor.
@@ -516,6 +518,8 @@ A Unix-oriented `Makefile` with equivalent targets is kept for WSL during the tr
 | `test_quant` | INT8 quantization round-trip |
 | `test_tensor_ser` | serialization round-trips + corruption rejection |
 | `test_parallel` | thread-pool partition, parallel GEMM vs oracle, scheduler causal order |
+| `test_silent_wrong` | models that once crashed or computed something other than what they say |
+| `fuzz_femd_runner` | FEMD loader and executor on seed artifacts and their mutations |
 | `test_compiler` | IR lowering, dead-elim, kernel selection, IR output == engine output, schedule validity |
 | `bench_matmul` / `bench_matmul_avx2` / `bench_avx2` / `bench_model` | performance measurements (Debug and Release; see `docs/benchmarks.md`) |
 

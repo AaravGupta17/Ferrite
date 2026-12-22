@@ -287,8 +287,9 @@ The parser walks the `ModelProto` → `GraphProto` (nodes, initializers, inputs,
 
 - Unsupported `op_type` → `(FeOpType)-1` → the loader returns `FE_ERR_SHAPE` **with a stderr message**. Nothing is silently dropped.
 - `Gemm` maps to `Linear`: a load-time pass folds `transB`, `alpha` and `beta` into the weights (`W` stored as `[K,N]`, bias as `[N]`, copy-on-write for shared initializers) and **refuses**, naming the node, anything it cannot express exactly (`transA=1`, per-row `C`, computed `B`/`C` that would need a transform).
-- ONNX `Conv` is N-D: the importer upgrades `FE_OP_CONV1D` → `FE_OP_CONV2D` when `kernel_shape` has rank ≥ 2.
-- `Softmax` with an axis other than the engine's last-axis implementation is rejected explicitly.
+- ONNX `Conv` is N-D: the importer upgrades `FE_OP_CONV1D` → `FE_OP_CONV2D` when `kernel_shape` has rank 2. Without `kernel_shape` the rank comes from `strides`, `dilations`, `pads` or the weight.
+- `Softmax` with an axis other than the engine's last-axis implementation is rejected explicitly, as are pool padding, `ceil_mode` and dilations, N-D transposes, and operators of a foreign domain.
+- Nodes the declared graph output does not depend on are dropped, and a model reading more than one graph input is refused.
 - `BatchNormalization` (and the norm ops' bias) require their inputs, or the load fails. Gemm's `C` is optional: omitted or `""` becomes a zero bias.
 
 Robustness is tested with `test_parser_fuzz`: every truncated prefix (596) plus 400 random byte flips load cleanly or fail loudly — never crash, never hang.
