@@ -5,6 +5,8 @@
 
 **A neural-network inference runtime in C11, with no third-party dependencies.**
 
+Project page: <https://ferrite-c11.github.io/FerriteWebsite/>
+
 Ferrite loads ONNX models and runs them on a CPU using only the C standard library.
 It has its own protobuf wire parser, its own graph optimiser, a lifetime-aware
 activation-memory planner and hand-written kernels. It has no BLAS, no protobuf
@@ -31,9 +33,9 @@ below.
 
 ## Features
 
-- **ONNX import with no dependencies.** A hand-written protobuf reader maps 20+ ONNX
-  operators. An unsupported operator, a truncated tensor or an over-rank shape is an
-  error, never a silent reshape.
+- **ONNX import with no dependencies.** A hand-written protobuf reader maps 27 ONNX
+  operators ([list below](#supported-onnx-operators)). An unsupported operator, a
+  truncated tensor or an over-rank shape is an error, never a silent reshape.
 - **Graph optimisation.** Shape inference, simplification, constant folding,
   Conv+BatchNorm fusion, common-subexpression elimination and dead-code elimination.
 - **Planned memory.** Weights and activations live in buffers the caller provides.
@@ -48,6 +50,20 @@ below.
   artifact. The ESP-IDF component runs FEMD artifacts without the ONNX parser.
 - **Testing.** A CTest suite, mandatory ASan/UBSan in CI, libFuzzer on the ONNX
   parser, a coverage floor and a comparison against ONNX Runtime.
+
+### Supported ONNX operators
+
+These are the operators `importer/onnx.c` maps. Some forms of them are not
+implemented and fail at load (see [Limitations](#limitations)).
+
+| Group | Operators |
+|---|---|
+| Linear algebra | `MatMul`, `Gemm`, `Transpose`, `Flatten` |
+| Convolution and pooling | `Conv` (1-D and 2-D), `MaxPool`, `AveragePool` |
+| Normalisation | `BatchNormalization`, `LayerNormalization`, `GroupNormalization` |
+| Elementwise math | `Add`, `Sub`, `Mul`, `Div`, `Neg`, `Exp`, `Log`, `Pow` |
+| Activations | `Relu`, `LeakyRelu`, `Elu`, `Sigmoid`, `Tanh`, `Gelu`, `Swish`, `Softmax` |
+| Attention | `MultiHeadAttention` (contrib opset) |
 
 ---
 
@@ -64,7 +80,7 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-The suite has 45 entries on Windows/MinGW and 44 on Linux x86-64. The default
+The suite has 47 entries on Windows/MinGW and 46 on Linux x86-64. The default
 build enables ASan/UBSan when the toolchain provides them. On Windows/MinGW,
 binaries are `*.exe` files in `build/`.
 
@@ -389,7 +405,8 @@ or input distributions, and no independent reproduction has been reported.
 ## Limitations
 
 - **ONNX Runtime is faster:** 1.8–2.2× in the authors' runs on one laptop. Ferrite trades speed for simplicity and zero dependencies.
-- **Operator coverage** is the 20+ mapped ONNX operators. Any other operator fails
+- **Operator coverage** is the 27 mapped ONNX operators
+  ([list](#supported-onnx-operators)). Any other operator fails
   at load with `FE_ERR_SHAPE`. So do forms of a mapped operator that no kernel
   implements: pool padding, `ceil_mode` and dilations, 1-D pooling, dilated or
   grouped (non-depthwise) convolution, batched MatMul, N-D Transpose, and Softmax
